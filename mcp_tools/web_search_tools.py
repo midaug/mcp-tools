@@ -266,9 +266,13 @@ def _browser_worker(req_q):
         if item is None:  # 停止信号
             break
         # 兼容旧的三元组 (url, timeout, result_q)；四元组末位为 wait_fast；
-        # 五元组末位为 search_query（非空表示走"首页输入框交互搜索"，而非直接拼 URL）。
+        # 五元组末位为 search_query（非空表示走 bing"首页输入框交互搜索"）；
+        # 六元组末位为 interact_cfg（通用交互搜索配置字典，供 smzdm 等站点复用）。
         search_query = None
-        if len(item) == 5:
+        interact_cfg = None
+        if len(item) == 6:
+            url, timeout, result_q, wait_fast, search_query, interact_cfg = item
+        elif len(item) == 5:
             url, timeout, result_q, wait_fast, search_query = item
         elif len(item) == 4:
             url, timeout, result_q, wait_fast = item
@@ -276,6 +280,7 @@ def _browser_worker(req_q):
             url, timeout, result_q = item
             wait_fast = False
         html = ""
+        result_page = None  # 交互搜索提交后真正承载结果的 page（可能是新标签页）
         try:
             if browser is None:
                 pw = sync_playwright().start()
@@ -295,7 +300,54 @@ def _browser_worker(req_q):
                 else route.abort()
             ))
             page = context.new_page()
-            if search_query:
+            if interact_cfg:
+                # 通用交互搜索：打开起始页 -> 定位输入框填入关键词 -> 按配置触发搜索。
+                # interact_cfg 支持：
+                #   input_selector  输入框选择器（必填）
+                #   input_value     要填入的内容（默认取 search_query）
+                #   submit          提交方式："enter"(默认) / "click"
+                #   submit_selector 提交按钮选择器（submit="click" 时必填）
+                #   new_tab        点击是否打开新标签页（默认 False），为真时从新标签页取结果
+                #   wait_selector  结果页需等待出现的选择器（可选）
+                #   wait_ms        提交后额外等待毫秒数（默认 1500）
+                page.goto(url, timeout=timeout * 1000, wait_until="domcontentloaded")
+                input_sel = interact_cfg.get("input_selector", "input")
+                box = page.locator(input_sel)
+                if box.count() == 0:
+                    raise RuntimeError(f"未找到输入框: {input_sel}")
+                box.first.fill(interact_cfg.get("input_value", search_query or ""))
+                submit_mode = interact_cfg.get("submit", "enter")
+                new_tab = bool(interact_cfg.get("new_tab", False))
+                if submit_mode == "click":
+                    sel = interact_cfg.get("submit_selector")
+                    if not sel:
+                        raise RuntimeError("submit=click 但未指定 submit_selector")
+                    if new_tab:
+                        with context.expect_page(timeout=8000) as popup_info:
+                            page.locator(sel).first.click()
+                        result_page = popup_info.value
+                    else:
+                        page.locator(sel).first.click()
+                        result_page = page
+                else:
+                    box.first.press("Enter")
+                    result_page = page
+                if result_page is not None:
+                    try:
+                        result_page.wait_for_load_state("domcontentloaded", timeout=timeout * 1000)
+                    except Exception:
+                        pass
+                    wait_sel = interact_cfg.get("wait_selector")
+                    if wait_sel:
+                        try:
+                            result_page.wait_for_selector(wait_sel, timeout=8000)
+                        except Exception:
+                            pass
+                    try:
+                        result_page.wait_for_timeout(int(interact_cfg.get("wait_ms", 1500)))
+                    except Exception:
+                        pass
+            elif search_query:
                 # 模拟真实用户：打开搜索首页 -> 在输入框填入关键词 -> 回车触发搜索。
                 # 实测这比直接拼 /search?q= 链接稳定得多：直接拼链接时 bing 会对中文长尾
                 # 做查询改写（丢弃长尾、只留高频短词），而交互路径会带上 form/pq 等一整套
@@ -330,7 +382,7 @@ def _browser_worker(req_q):
                         page.wait_for_load_state("networkidle", timeout=min(timeout * 1000, 8000))
                     except Exception:
                         pass
-            html = page.content()
+            html = (result_page or page).content()
             context.close()
         except Exception as e:
             logger.warning("浏览器渲染失败 %s: %s", url, e)
@@ -421,6 +473,37 @@ def _search_home_with_browser(query, timeout=BROWSER_TIMEOUT):
         return result_q.get(timeout=timeout + 10) or ""
     except queue.Empty:
         logger.warning("交互式搜索超时: %s", query)
+        return ""
+
+
+def interactive_search_html(start_url, query, interact_cfg, timeout=BROWSER_TIMEOUT):
+    """通用交互搜索：打开 start_url，按 interact_cfg 在输入框填入 query 并触发搜索，
+    返回最终结果页 HTML；失败返回空字符串。
+
+    与 _search_home_with_browser 共用同一个 Playwright 后台线程/浏览器实例。
+    interact_cfg 的字段说明见 _browser_worker 内的通用交互分支。
+    """
+    global _browser_thread, _browser_req_queue
+    if not HAS_PLAYWRIGHT:
+        return ""
+    if not _is_safe_url(start_url):
+        logger.warning("交互搜索起始页 URL 未通过安全校验: %s", start_url)
+        return ""
+    with _browser_lock:
+        if _browser_thread is None:
+            _browser_req_queue = queue.Queue()
+            _browser_thread = threading.Thread(
+                target=_browser_worker, args=(_browser_req_queue,), daemon=True,
+                name="playwright-renderer",
+            )
+            _browser_thread.start()
+    result_q = queue.Queue(maxsize=1)
+    # 六元组末位为 interact_cfg，标记 worker 走通用交互分支
+    _browser_req_queue.put((start_url, timeout, result_q, True, query, interact_cfg))
+    try:
+        return result_q.get(timeout=timeout + 15) or ""
+    except queue.Empty:
+        logger.warning("通用交互搜索超时: %s", query)
         return ""
 
 

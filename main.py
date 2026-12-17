@@ -5,6 +5,7 @@ from mcp.types import TextContent
 
 from mcp_tools import time_tools
 from mcp_tools import web_search_tools
+from mcp_tools import smzdm_tools
 
 
 def _build_auth():
@@ -91,6 +92,24 @@ def fetch_url(url: str) -> TextContent:
         # 避免用 [url] 方括号：部分客户端（如 CherryStudio）以 Markdown 渲染
         # 工具返回，[...] 会被误当成链接/图片语法，导致正文被错误吞掉。
         return TextContent(type="text", text=f"网页地址: {target}\n正文内容:\n{result.text}")
+    except Exception as e:
+        return TextContent(type="text", text=f"工具执行错误: {str(e)}")
+
+
+@mcp.tool()
+def smzdm_deals(query: str) -> TextContent:
+    """搜索什么值得买的历史优惠/好价，返回商品优惠信息列表。
+
+    适合查询"某商品历史低价/优惠价格/最近好价"，例如"降噪耳机 好价"、"戴森吹风机"。
+    每条结果包含：标题、链接、现价、原价、优惠平台、发布时间、概览、值率。
+    本工具模拟在站内搜索框输入关键词获取结果；若站点要求人机验证会给出明确提示。
+
+    参数:
+        query: 要查询的商品名/关键词。
+    """
+    try:
+        info = smzdm_tools.search_deals(query)
+        return TextContent(type="text", text=info)
     except Exception as e:
         return TextContent(type="text", text=f"工具执行错误: {str(e)}")
 
