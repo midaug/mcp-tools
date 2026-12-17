@@ -86,7 +86,9 @@ def fetch_url(url: str) -> TextContent:
                 type="text",
                 text=f"抓取失败：地址不可访问、非公网地址或页面无有效文本: {target}",
             )
-        return TextContent(type="text", text=f"网页 [{target}] 的正文内容:\n{content}")
+        # 避免用 [url] 方括号：部分客户端（如 CherryStudio）以 Markdown 渲染
+        # 工具返回，[...] 会被误当成链接/图片语法，导致正文被错误吞掉。
+        return TextContent(type="text", text=f"网页地址: {target}\n正文内容:\n{content}")
     except Exception as e:
         return TextContent(type="text", text=f"工具执行错误: {str(e)}")
 
