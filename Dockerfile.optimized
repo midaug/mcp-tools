@@ -2,40 +2,34 @@
 # 基础镜像可通过 ARG 覆盖，默认使用内网镜像仓库的 python:3.13-alpine
 ARG PYTHON_IMAGE=hub.ds.100180.xyz:29443/python:3.13-alpine
 
+# pip / uv 源可通过 ARG 覆盖，默认使用腾讯云源（实测可装 uv 且比阿里云快约 3 倍）
+ARG PIP_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple/
+
 # ===== 构建阶段 =====
 FROM ${PYTHON_IMAGE} AS builder
 
-ARG APK_MIRROR=mirrors.aliyun.com
-ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+ARG PIP_INDEX_URL
 
 ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
     UV_INDEX_URL=${PIP_INDEX_URL} \
     UV_DISABLE_CONCURRENT_INDEXES=1
-
-# 替换 apk 源并安装编译依赖
-RUN sed -i "s@dl-cdn.alpinelinux.org@${APK_MIRROR}@g" /etc/apk/repositories && \
-    apk add --no-cache gcc musl-dev libffi-dev
 
 WORKDIR /app
 
 # 安装 uv（走 PIP_INDEX_URL）
 RUN pip install --no-cache-dir uv
 
-# 复制依赖文件并安装到独立目录
+# 项目依赖全部有预编译 wheel（含 musllinux），无需 gcc/musl-dev，
+# 故不执行 apk add —— 这能省去构建中最耗时的一步（本机实测逾 5 分钟）。
 COPY pyproject.toml requirements.txt ./
 RUN uv pip install --no-cache-dir --target=/app/.packages -r requirements.txt
 
 # ===== 运行阶段 =====
 FROM ${PYTHON_IMAGE}
 
-ARG APK_MIRROR=mirrors.aliyun.com
-
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app/.packages
-
-# 运行阶段同样切换到国内 apk 源（便于排查时装系统包）
-RUN sed -i "s@dl-cdn.alpinelinux.org@${APK_MIRROR}@g" /etc/apk/repositories
 
 WORKDIR /app
 

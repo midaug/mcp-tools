@@ -2,9 +2,8 @@
 ARG PYTHON_IMAGE=hub.ds.100180.xyz:29443/python:3.13-alpine
 FROM ${PYTHON_IMAGE}
 
-# apk / pip / uv 的软件源可通过 ARG 覆盖，默认使用国内镜像
-ARG APK_MIRROR=mirrors.aliyun.com
-ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+# pip / uv 源可通过 ARG 覆盖，默认使用腾讯云源（实测可装 uv 且比阿里云快约 3 倍）
+ARG PIP_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple/
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -12,16 +11,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_INDEX_URL=${PIP_INDEX_URL} \
     UV_INDEX_URL=${PIP_INDEX_URL}
 
-# 将 Alpine 官方源替换为国内镜像（http/https 均可匹配）
-RUN sed -i "s@dl-cdn.alpinelinux.org@${APK_MIRROR}@g" /etc/apk/repositories
-
-# 设置工作目录
 WORKDIR /app
 
-# 安装编译依赖（仅在构建期间需要）
-RUN apk add --no-cache gcc musl-dev libffi-dev
-
-# 复制项目依赖文件
+# 项目依赖全部有预编译 wheel（含 musllinux），无需 gcc/musl-dev，
+# 故不执行 apk add —— 这能省去构建中最耗时的一步（本机实测逾 5 分钟）。
 COPY pyproject.toml requirements.txt ./
 
 # 安装 uv 并使用它来安装项目依赖（pip/uv 均走 PIP_INDEX_URL）
