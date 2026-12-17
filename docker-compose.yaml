@@ -13,6 +13,10 @@ services:
       - SEARXNG_SNIPPET_LEN=500
       # 浏览器搜索通道：与 SearXNG 并行检索公开搜索页（1 开 / 0 关，关则仅用 SearXNG）
       - SEARCH_BROWSER_FALLBACK=1
+      # 浏览器检索入口：只用纯 q，勿加 mkt/setlang/ensearch（会切到国际版索引）
+      - SEARCH_FALLBACK_URL=https://cn.bing.com/search?q={query}
+      # 等待 SearXNG 路的最长秒数，超时只用浏览器路结果
+      - SEARCH_SX_TIMEOUT=3
       # 并行搜索合并去重后返回的结果条数
       - SEARCH_RESULT_COUNT=16
       # fetch_url 正文截断长度（字符），范围 500-50000

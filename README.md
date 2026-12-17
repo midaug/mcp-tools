@@ -70,8 +70,8 @@ docker compose up -d --build
 | `SEARXNG_LANGUAGE` | `zh` | 搜索语言 |
 | `SEARCH_BROWSER_FALLBACK` | `1` | 浏览器搜索通道：与 SearXNG 并行检索公开搜索页（`1` 开 / `0` 关，关闭则仅用 SearXNG 单路） |
 | `SEARCH_RESULT_COUNT` | `16` | 并行搜索合并去重后返回的结果条数上限，范围 1–40；实际条数取决于搜索源返回的不同结果数（当前数据源约 10 条） |
-| `SEARCH_SX_TIMEOUT` | `6` | 并行搜索时等待 SearXNG 路的最长秒数，超时则放弃该路、只用浏览器路结果，避免被慢路拖累 |
-| `SEARCH_FALLBACK_URL` | `https://cn.bing.com/search?q={query}&mkt=zh-CN&setlang=zh-hans` | 浏览器检索的搜索页模板，`{query}` 会被替换为搜索词；需指向公网可访问地址 |
+| `SEARCH_SX_TIMEOUT` | `3` | 并行搜索时等待 SearXNG 路的最长秒数，超时则放弃该路、只用浏览器路结果，避免被慢路拖累 |
+| `SEARCH_FALLBACK_URL` | `https://cn.bing.com/search?q={query}` | 浏览器检索的搜索页模板，`{query}` 会被替换为搜索词；需指向公网可访问地址。注意不要附加 `mkt`/`setlang` 参数，否则会被切到国际版索引 |
 | `FETCH_MAX_LENGTH` | `4000` | `fetch_url` 正文截断字符数，范围 500–50000；当前 compose 配为 `6000` |
 | `FETCH_TIMEOUT` | `8` | `fetch_url` 单次请求超时秒数，慢站点可调大 |
 | `FETCH_ALLOW_INSECURE_SSL` | `1` | SSL 证书校验失败时是否降级为不校验证书重试（`1` 开 / `0` 关）；不少站点证书链不全，开启可正常抓取 |

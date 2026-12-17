@@ -42,7 +42,10 @@ FETCH_BROWSER_FALLBACK = os.getenv("FETCH_BROWSER_FALLBACK", "1").lower() not in
 # 设为 0 则退回仅使用 SearXNG 单路。
 SEARCH_BROWSER_FALLBACK = os.getenv("SEARCH_BROWSER_FALLBACK", "1").lower() not in ("0", "false", "no")
 # 浏览器搜索使用的搜索引擎入口（默认国内可直连的 cn.bing.com）
-SEARCH_FALLBACK_URL = os.getenv("SEARCH_FALLBACK_URL", "https://cn.bing.com/search?q={query}&mkt=zh-CN&setlang=zh-hans")
+# 注意：不要加 mkt=zh-CN&setlang=zh-hans 这类市场/语言参数。
+# 实测二者同时出现会把 cn.bing.com 切到"国际版"索引，中文长尾查询返回空/泛化结果；
+# 只用纯 q（bing 自动识别为国内版）才能得到与浏览器一致的正确结果。
+SEARCH_FALLBACK_URL = os.getenv("SEARCH_FALLBACK_URL", "https://cn.bing.com/search?q={query}")
 # 并行搜索最终返回的结果条数（两路合并去重后截取，默认 16）
 try:
     SEARCH_RESULT_COUNT = int(os.getenv("SEARCH_RESULT_COUNT", "16") or 16)
@@ -51,9 +54,9 @@ except ValueError:
 SEARCH_RESULT_COUNT = max(1, min(SEARCH_RESULT_COUNT, 40))
 # 并行搜索时等待 SearXNG 路的最长时间（秒）；超时则放弃该路，只用浏览器路结果
 try:
-    SEARCH_SX_TIMEOUT = float(os.getenv("SEARCH_SX_TIMEOUT", "6") or 6)
+    SEARCH_SX_TIMEOUT = float(os.getenv("SEARCH_SX_TIMEOUT", "3") or 3)
 except ValueError:
-    SEARCH_SX_TIMEOUT = 6.0
+    SEARCH_SX_TIMEOUT = 3.0
 # 静态提取正文少于该字符数时，才尝试浏览器渲染（避免正常页面都走慢路径）
 try:
     BROWSER_MIN_TEXT = int(os.getenv("FETCH_BROWSER_MIN_TEXT", "200") or 200)
@@ -515,30 +518,23 @@ def _search_via_browser(query, count, limit):
         return []
     label = _search_source_label()
     parsed = []
-    # bing 结果页每页约 10 条，且该入口的翻页参数不生效（各页内容相同），
-    # 故只取首页，避免无谓等待。快速渲染模式下约 1 秒完成。
-    for first in (1,):
-        if len(parsed) >= count:
-            break
-        base = SEARCH_FALLBACK_URL.replace("{query}", quote(query))
-        sep = "&" if "?" in base else "?"
-        target = f"{base}{sep}first={first}"
-        # 导航前校验，防止配置被改成内网地址时触发 SSRF
-        if not _is_safe_url(target):
-            logger.warning("浏览器搜索 URL 未通过安全校验: %s", target)
-            break
-        html = _render_with_browser(target, timeout=BROWSER_TIMEOUT, wait_fast=True)
-        if not html:
-            logger.warning("浏览器搜索未获取到页面: %s", target)
-            break
-        try:
-            page_results = _parse_bing_html(html, limit, label)
-        except Exception as e:
-            logger.warning("浏览器搜索解析失败: %s", e)
-            break
-        if not page_results:
-            break
-        parsed.extend(page_results)
+    # 直接用纯 q 访问（不附加 first/mkt/setlang 等参数）：
+    # 实测这些参数会把 cn.bing.com 切到"国际版"索引，导致中文查询结果为空或泛化。
+    # bing 结果页每页约 10 条，翻页参数也无效，故只取首页。快速渲染约 1 秒完成。
+    target = SEARCH_FALLBACK_URL.replace("{query}", quote(query))
+    # 导航前校验，防止配置被改成内网地址时触发 SSRF
+    if not _is_safe_url(target):
+        logger.warning("浏览器搜索 URL 未通过安全校验: %s", target)
+        return []
+    html = _render_with_browser(target, timeout=BROWSER_TIMEOUT, wait_fast=True)
+    if not html:
+        logger.warning("浏览器搜索未获取到页面: %s", target)
+        return []
+    try:
+        parsed = _parse_bing_html(html, limit, label)
+    except Exception as e:
+        logger.warning("浏览器搜索解析失败: %s", e)
+        return []
     return parsed[:count]
 
 
