@@ -1,5 +1,6 @@
 import ipaddress
 import json
+import re
 import logging
 import os
 import socket
@@ -109,13 +110,20 @@ def fetch_web_content(url, timeout=FETCH_TIMEOUT):
             response.encoding = response.apparent_encoding
 
         soup = BeautifulSoup(response.text, 'html.parser')
-        for script in soup(["script", "style"]):
-            script.decompose()
+        # 去掉不承载正文的语义化标签，避免导航/页脚等噪声混入正文
+        for tag in soup(["script", "style", "noscript", "iframe",
+                         "svg", "nav", "footer", "header", "aside", "form"]):
+            tag.decompose()
 
         text = soup.get_text()
         lines = (line.strip() for line in text.splitlines())
         chunks = (phrase.strip() for line in lines for phrase in line.split("  "))
         text = ' '.join(chunk for chunk in chunks if chunk)
+
+        # 在句末标点处断行，让正文有段落结构，便于模型阅读。
+        # "9~13℃" 这类紧凑数据内部无句末标点，不会被拆散。
+        text = re.sub(r"([。！？!?])", r"\1\n", text)
+        text = '\n'.join(part.strip() for part in text.splitlines() if part.strip())
 
         if len(text) > limit:
             text = text[:limit] + f"...[正文已截断至 {limit} 字符]"
