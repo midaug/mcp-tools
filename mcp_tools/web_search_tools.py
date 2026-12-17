@@ -4,6 +4,8 @@ import re
 import logging
 import os
 import socket
+import threading
+import queue
 from collections import namedtuple
 from urllib.parse import urlparse
 
@@ -21,10 +23,31 @@ except ImportError:
     trafilatura = None
     HAS_TRAFILATURA = False
 
+# Playwright 无头浏览器兜底：仅当静态提取正文过短（多为动态渲染页面）时启用。
+# 作为可选增强，未安装或渲染失败时自动回退到静态结果，不影响核心能力。
+try:
+    from playwright.sync_api import sync_playwright
+    HAS_PLAYWRIGHT = True
+except ImportError:
+    sync_playwright = None
+    HAS_PLAYWRIGHT = False
+
 logger = logging.getLogger(__name__)
 
 # 是否启用 trafilatura 智能正文提取（默认开，可用环境变量关闭）
 FETCH_SMART_EXTRACT = os.getenv("FETCH_SMART_EXTRACT", "1").lower() not in ("0", "false", "no")
+# 是否启用浏览器渲染兜底（默认开，可用环境变量关闭）
+FETCH_BROWSER_FALLBACK = os.getenv("FETCH_BROWSER_FALLBACK", "1").lower() not in ("0", "false", "no")
+# 静态提取正文少于该字符数时，才尝试浏览器渲染（避免正常页面都走慢路径）
+try:
+    BROWSER_MIN_TEXT = int(os.getenv("FETCH_BROWSER_MIN_TEXT", "200") or 200)
+except ValueError:
+    BROWSER_MIN_TEXT = 200
+# 浏览器渲染超时（秒）
+try:
+    BROWSER_TIMEOUT = int(os.getenv("FETCH_BROWSER_TIMEOUT", "20") or 20)
+except ValueError:
+    BROWSER_TIMEOUT = 20
 
 # 抓取正文的超时（秒），可通过环境变量覆盖
 try:
@@ -201,6 +224,101 @@ def _smart_extract(html, url=""):
     return refined
 
 
+# Playwright Sync API 不能在 asyncio 事件循环所在线程使用（FastMCP 工具运行在
+# asyncio 循环里），因此放到专用后台线程执行，通过队列通信。进程级复用一个
+# 浏览器实例，摊薄启动开销。
+_browser_thread = None
+_browser_req_queue = None
+_browser_lock = threading.Lock()
+
+
+def _browser_worker(req_q):
+    """后台线程：持有唯一的 Playwright 实例，循环处理渲染请求。"""
+    pw = None
+    browser = None
+    while True:
+        item = req_q.get()
+        if item is None:  # 停止信号
+            break
+        url, timeout, result_q = item
+        html = ""
+        try:
+            if browser is None:
+                pw = sync_playwright().start()
+                browser = pw.chromium.launch(
+                    headless=True,
+                    args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+                )
+            context = browser.new_context(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                           "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                locale="zh-CN",
+            )
+            # 拦截图片/字体/媒体等资源，只保留文档与脚本，加速渲染
+            context.route("**/*", lambda route: (
+                route.continue_() if route.request.resource_type in
+                ("document", "script", "stylesheet", "xhr", "fetch")
+                else route.abort()
+            ))
+            page = context.new_page()
+            page.goto(url, timeout=timeout * 1000, wait_until="domcontentloaded")
+            try:
+                page.wait_for_load_state("networkidle", timeout=min(timeout * 1000, 8000))
+            except Exception:
+                pass
+            html = page.content()
+            context.close()
+        except Exception as e:
+            logger.warning("浏览器渲染失败 %s: %s", url, e)
+            # 浏览器可能已崩溃，下次重建
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+                browser = None
+        finally:
+            result_q.put(html)
+    if browser is not None:
+        try:
+            browser.close()
+        except Exception:
+            pass
+    if pw is not None:
+        try:
+            pw.stop()
+        except Exception:
+            pass
+
+
+def _render_with_browser(url, timeout=BROWSER_TIMEOUT):
+    """在后台线程渲染页面，返回渲染后的 HTML；失败返回空字符串。"""
+    global _browser_thread, _browser_req_queue
+    if not HAS_PLAYWRIGHT:
+        return ""
+    # 导航前再次校验，防止解析结果变化后访问到内网地址
+    if not _is_safe_url(url):
+        logger.warning("浏览器渲染前 SSRF 校验未通过: %s", url)
+        return ""
+
+    with _browser_lock:
+        if _browser_thread is None:
+            _browser_req_queue = queue.Queue()
+            _browser_thread = threading.Thread(
+                target=_browser_worker, args=(_browser_req_queue,), daemon=True,
+                name="playwright-renderer",
+            )
+            _browser_thread.start()
+
+    result_q = queue.Queue(maxsize=1)
+    _browser_req_queue.put((url, timeout, result_q))
+    try:
+        return result_q.get(timeout=timeout + 10) or ""
+    except queue.Empty:
+        logger.warning("浏览器渲染超时: %s", url)
+        return ""
+
+
 def fetch_web_content(url, timeout=FETCH_TIMEOUT):
     """抓取单个网页的正文，返回 FetchResult(text, error)。
 
@@ -264,6 +382,18 @@ def fetch_web_content(url, timeout=FETCH_TIMEOUT):
             response.encoding = response.apparent_encoding
 
         text = _smart_extract(response.text, current_url)
+
+        # 静态正文过短：多为 JS 动态渲染页面，尝试无头浏览器渲染兜底。
+        # 仅在启用且 Playwright 可用时触发，避免正常页面都走慢路径。
+        if (FETCH_BROWSER_FALLBACK and HAS_PLAYWRIGHT and len(text) < BROWSER_MIN_TEXT):
+            logger.info("静态正文过短(%d字)，尝试浏览器渲染: %s", len(text), current_url)
+            rendered_html = _render_with_browser(current_url)
+            if rendered_html:
+                rendered_text = _smart_extract(rendered_html, current_url)
+                # 取渲染后更完整的正文
+                if len(rendered_text) > len(text):
+                    logger.info("浏览器渲染获得更完整正文: %d -> %d 字", len(text), len(rendered_text))
+                    text = rendered_text
 
         # 正文极短且含验证关键词（有些站不跳转，直接渲染验证页）
         if _looks_like_captcha(current_url, text):
