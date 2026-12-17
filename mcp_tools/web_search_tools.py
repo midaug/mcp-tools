@@ -11,7 +11,20 @@ import requests
 import urllib3
 from bs4 import BeautifulSoup
 
+# trafilatura 是学术界公认的正文提取 SOTA（F1≈0.94，45+ 语言），对文章类页面
+# 去噪远优于朴素 BeautifulSoup；但它偏向"文章"，会丢弃数据型页面的表格。
+# 因此采用双提取器：trafilatura 提纯正文 + 朴素算法兜底补表格，智能取舍。
+try:
+    import trafilatura
+    HAS_TRAFILATURA = True
+except ImportError:
+    trafilatura = None
+    HAS_TRAFILATURA = False
+
 logger = logging.getLogger(__name__)
+
+# 是否启用 trafilatura 智能正文提取（默认开，可用环境变量关闭）
+FETCH_SMART_EXTRACT = os.getenv("FETCH_SMART_EXTRACT", "1").lower() not in ("0", "false", "no")
 
 # 抓取正文的超时（秒），可通过环境变量覆盖
 try:
@@ -123,6 +136,71 @@ def _is_safe_url(url):
         return False
 
 
+def _plain_extract(html):
+    """朴素的 BeautifulSoup 正文提取：保留全部可见文本（含表格数据）。"""
+    soup = BeautifulSoup(html, 'html.parser')
+    for tag in soup(["script", "style", "noscript", "iframe",
+                     "svg", "nav", "footer", "header", "aside", "form"]):
+        tag.decompose()
+
+    text = soup.get_text()
+    lines = (line.strip() for line in text.splitlines())
+    chunks = (phrase.strip() for line in lines for phrase in line.split("  "))
+    text = ' '.join(chunk for chunk in chunks if chunk)
+
+    # 在句末标点处断行，让正文有段落结构，便于模型阅读。
+    # 中文：。！？ 直接断行（"9~13℃" 内部无句末标点，不会被拆散）。
+    # 英文：仅当句号后接空格+大写字母才断，避免拆开 3.14 / example.com /
+    #       v2.13.1 / U.S.A. 这类小数、域名、版本号和缩写。
+    text = re.sub(r"([。！？])", r"\1\n", text)
+    text = re.sub(r"(?<![A-Z])\.(?=\s+[A-Z])", ".\n", text)
+    return '\n'.join(part.strip() for part in text.splitlines() if part.strip())
+
+
+def _smart_extract(html, url=""):
+    """双提取器智能合并正文。
+
+    trafilatura 提纯文章正文（去导航/页脚/广告），朴素算法保留表格等结构化数据。
+    策略：
+      - trafilatura 不可用/未启用 -> 直接用朴素算法
+      - trafilatura 结果为空 -> 用朴素算法
+      - trafilatura 结果相对朴素算法过短（<50%，常见于数据型页面被误删）
+        -> 用朴素算法（避免丢失表格等关键数据）
+      - 否则用 trafilatura 的干净结果
+    """
+    plain = _plain_extract(html)
+
+    if not (HAS_TRAFILATURA and FETCH_SMART_EXTRACT):
+        return plain
+
+    try:
+        # 先剥离明显的噪声标签，再交给 trafilatura，避免简单页面中 nav 文本混入
+        soup = BeautifulSoup(html, 'html.parser')
+        for tag in soup(["script", "style", "noscript", "iframe",
+                         "svg", "nav", "footer", "header", "aside", "form"]):
+            tag.decompose()
+        cleaned_html = str(soup)
+        refined = trafilatura.extract(cleaned_html, include_tables=True, favor_recall=True) or ""
+    except Exception as e:
+        logger.warning("trafilatura 提取失败，回退朴素算法: %s", e)
+        return plain
+
+    if not refined:
+        return plain
+
+    refined = '\n'.join(part.strip() for part in refined.splitlines() if part.strip())
+    if not plain:
+        return refined
+
+    ratio = len(refined) / len(plain)
+    # trafilatura 明显更短：多半是数据型页面（表格/列表）被它当噪声删了，
+    # 此时朴素算法的信息更完整，用它兜底。
+    if ratio < 0.5:
+        logger.info("trafilatura 结果偏短(%.0f%%)，采用朴素提取保留表格数据: %s", ratio, url)
+        return plain
+    return refined
+
+
 def fetch_web_content(url, timeout=FETCH_TIMEOUT):
     """抓取单个网页的正文，返回 FetchResult(text, error)。
 
@@ -185,24 +263,7 @@ def fetch_web_content(url, timeout=FETCH_TIMEOUT):
         if not response.encoding or response.encoding.lower() == "iso-8859-1":
             response.encoding = response.apparent_encoding
 
-        soup = BeautifulSoup(response.text, 'html.parser')
-        # 去掉不承载正文的语义化标签，避免导航/页脚等噪声混入正文
-        for tag in soup(["script", "style", "noscript", "iframe",
-                         "svg", "nav", "footer", "header", "aside", "form"]):
-            tag.decompose()
-
-        text = soup.get_text()
-        lines = (line.strip() for line in text.splitlines())
-        chunks = (phrase.strip() for line in lines for phrase in line.split("  "))
-        text = ' '.join(chunk for chunk in chunks if chunk)
-
-        # 在句末标点处断行，让正文有段落结构，便于模型阅读。
-        # 中文：。！？ 直接断行（"9~13℃" 内部无句末标点，不会被拆散）。
-        # 英文：仅当句号后接空格+大写字母才断，避免拆开 3.14 / example.com /
-        #       v2.13.1 / U.S.A. 这类小数、域名、版本号和缩写。
-        text = re.sub(r"([。！？])", r"\1\n", text)
-        text = re.sub(r"(?<![A-Z])\.(?=\s+[A-Z])", ".\n", text)
-        text = '\n'.join(part.strip() for part in text.splitlines() if part.strip())
+        text = _smart_extract(response.text, current_url)
 
         # 正文极短且含验证关键词（有些站不跳转，直接渲染验证页）
         if _looks_like_captcha(current_url, text):
