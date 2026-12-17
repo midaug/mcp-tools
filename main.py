@@ -100,9 +100,22 @@ def fetch_url(url: str) -> TextContent:
 @mcp.tool()
 def smzdm_deals(query: str = None, min_price: Optional[float] = None,
                 max_price: Optional[float] = None, category: str = None) -> TextContent:
-    """查询什么值得买的优惠信息，支持关键词搜索和热门榜单两种模式。
+    """查询什么值得买（smzdm）的历史优惠/好价与热门榜单。
 
-    每条结果包含：标题、链接、现价、原价、优惠平台、发布时间、概览、值率。
+    两种模式：传 query 按关键词搜索历史优惠；传 category 查询热门榜单。
+    返回结构化 JSON，每条结果字段：title(标题)、url(详情链接)、image(图片链接)、
+    price(现价)、original_price(原价)、platform(优惠平台)、publish_time(发布时间)、
+    vote_rate(值率)、value_vote(值/不值人数提示)、favorites(收藏数)、comments(评论数)、
+    summary(优惠概览)。
+
+    【展示要求】向用户呈现时必须用 Markdown 友好排版，不要原样输出 JSON：
+      - 每条结果用带序号的小标题，标题文字做成可点击链接：`### 1. [标题](url)`
+      - 标题下用 Markdown 显示图片，让图能直接看到：`![商品图](image)`
+      - 紧跟一行整齐列出关键字段，例如：
+        `**¥现价**（~~原价~~）｜平台｜发布于 时间｜值率｜评论数｜收藏数`
+      - 再用引用块给出概览：`> 概览内容`
+      - 多条结果之间用分隔线 `---` 分隔
+    务必让链接可点击、图片可显示，标题、价格、值率、发布时间、评论数等一目了然。
 
     参数:
         query: 搜索词，用于按关键词查询历史优惠/好价（如"戴森吹风机"）。榜单模式下可省略。
