@@ -10,6 +10,7 @@
 import json
 import logging
 import os
+import re
 from urllib.parse import quote
 
 import requests
@@ -220,10 +221,52 @@ def _extract_deals(html, limit, summary_len):
         if len(summary) > summary_len:
             summary = summary[:summary_len] + "..."
 
-        vote = ""
-        vote_el = card.select_one("[class*=feed-vote__trigger]")
+        # 值率与投票人数提示：列表卡片给出百分比与一句提示文案（无独立人数）
+        vote_rate = ""
+        vote_label = ""
+        vote_el = card.select_one("button[class*=feed-vote__trigger], [class*=feed-vote__trigger]")
         if vote_el:
-            vote = vote_el.get("aria-label") or ""
+            vote_label = vote_el.get("aria-label") or ""
+            rate_el = vote_el.select_one("[class*=feed-vote__rate]")
+            if rate_el:
+                vote_rate = rate_el.get_text(strip=True)
+            if not vote_rate:
+                m = re.search(r"值率\s*([^，,]+)", vote_label)
+                if m:
+                    vote_rate = m.group(1).strip()
+
+        # 图片链接：卡片主图
+        image = ""
+        img_el = card.select_one(".feed-card-image__img, [class*=card-image] img, img[class*=image]")
+        if img_el:
+            image = (img_el.get("src") or img_el.get("data-src") or "").strip()
+
+        # 收藏数：收藏按钮的 stat-value 或 aria-label（如"收藏，2人收藏"）
+        favorites = ""
+        fav_el = card.select_one(
+            "button[aria-label*=收藏] [class*=stat-value], "
+            "[aria-label*=收藏] [class*=stat-value]"
+        )
+        if fav_el:
+            favorites = fav_el.get_text(strip=True)
+        if not favorites:
+            fav_btn = card.select_one("[aria-label*=收藏]")
+            if fav_btn:
+                m = re.search(r"(\d+)\s*人收藏", fav_btn.get("aria-label") or "")
+                if m:
+                    favorites = m.group(1)
+
+        # 评论数：评论链接的 stat-value
+        comments = ""
+        cmt_el = card.select_one('a[href*="#comments"] [class*=stat-value]')
+        if cmt_el:
+            comments = cmt_el.get_text(strip=True)
+        if not comments:
+            cmt_link = card.select_one('a[href*="#comments"]')
+            if cmt_link:
+                m = re.search(r"(\d+)", cmt_link.get("aria-label") or "")
+                if m:
+                    comments = m.group(1)
 
         deal = {
             "title": title,
@@ -233,9 +276,12 @@ def _extract_deals(html, limit, summary_len):
             "platform": platform,
             "publish_time": pubtime,
             "summary": summary,
+            "image": image,
+            "vote_rate": vote_rate,
+            "value_vote": vote_label,
+            "favorites": favorites,
+            "comments": comments,
         }
-        if vote:
-            deal["votes"] = vote
         deals.append(deal)
         if len(deals) >= limit:
             break
