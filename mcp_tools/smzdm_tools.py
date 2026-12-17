@@ -37,6 +37,26 @@ SMZDM_SEARCH_URL = os.getenv(
     "https://search.smzdm.com/?s={query}&channel_id=haojia&v=b&mx_v=b",
 )
 
+# 榜单分类：友好名称 -> 精选页 URL（注意路径末尾的斜杠，缺失会被站点拦截）。
+# 分类模式不需要 query，直接返回对应榜单。
+CATEGORY_URLS = {
+    "好价首页": "https://www.smzdm.com/jingxuan/",
+    "24小时最热": "https://www.smzdm.com/jingxuan/?tab=hour_rank&sub_tab=hot24",
+    "12小时最热": "https://www.smzdm.com/jingxuan/?tab=hour_rank&sub_tab=hot12",
+    "绝对值": "https://www.smzdm.com/jingxuan/?sub_tab=104979",
+    "历史低价": "https://www.smzdm.com/jingxuan/?sub_tab=14995",
+    "热评好价": "https://www.smzdm.com/jingxuan/?sub_tab=reping_haojia",
+}
+# 类别别名，方便模型/用户用不同叫法命中
+CATEGORY_ALIASES = {
+    "好价": "好价首页", "首页": "好价首页", "default": "好价首页",
+    "24h": "24小时最热", "hot24": "24小时最热", "24小时热门": "24小时最热",
+    "12h": "12小时最热", "hot12": "12小时最热", "12小时热门": "12小时最热",
+    "绝对值首页": "绝对值", "juezhi": "绝对值",
+    "历史低价首页": "历史低价", "lishidijia": "历史低价",
+    "热评": "热评好价", "热评好价首页": "热评好价",
+}
+
 # 浏览器身份 Cookie。站点对请求身份有校验，失效时从浏览器开发者工具
 # 复制一份新的 Cookie，填入环境变量 SMZDM_COOKIE（或更新下方默认值）。
 DEFAULT_COOKIE = (
@@ -243,42 +263,72 @@ def _build_price_filter(min_price, max_price):
     return ""
 
 
-def search_deals(query, min_price=None, max_price=None):
-    """搜索什么值得买历史优惠，返回结构化结果（JSON 字符串）。
+def resolve_category(category):
+    """把用户传入的分类名解析为标准分类名；未知返回 None。"""
+    if not category:
+        return None
+    key = str(category).strip()
+    if key in CATEGORY_URLS:
+        return key
+    return CATEGORY_ALIASES.get(key.lower())
 
-    携带浏览器身份请求站内搜索页并解析商品卡片；身份失效时给出明确提示。
-    min_price / max_price 可选，用于按价格区间过滤结果。
+
+def search_deals(query=None, min_price=None, max_price=None, category=None):
+    """查询什么值得买优惠，返回结构化结果（JSON 字符串）。
+
+    两种模式：
+    1) 搜索模式（默认）：传 query，按关键词搜索历史优惠；可用价格区间过滤。
+    2) 榜单模式：传 category 指定榜单分类，不需要 query，返回该榜单热门推荐。
+
+    携带浏览器身份请求并解析商品卡片；身份失效时给出明确提示。
     """
-    query = (query or "").strip()
-    if not query:
-        return json.dumps({"error": "搜索词不能为空"}, ensure_ascii=False)
+    # ---- 榜单模式 ----
+    cat = resolve_category(category)
+    if cat:
+        target = CATEGORY_URLS[cat]
+        label = f"榜单:{cat}"
+    else:
+        # category 传了但无法识别：明确报错，避免静默落到搜索模式
+        if category and str(category).strip():
+            return json.dumps({
+                "error": "未知分类",
+                "valid_categories": list(CATEGORY_URLS.keys()),
+            }, ensure_ascii=False)
+        # ---- 搜索模式 ----
+        query = (query or "").strip()
+        if not query:
+            return json.dumps({
+                "error": "搜索词不能为空；若要查榜单请传 category",
+                "valid_categories": list(CATEGORY_URLS.keys()),
+            }, ensure_ascii=False)
 
-    # 价格参数校验
-    try:
-        min_price = float(min_price) if min_price not in (None, "") else None
-        max_price = float(max_price) if max_price not in (None, "") else None
-    except (ValueError, TypeError):
-        return json.dumps({"error": "价格参数必须是数字"}, ensure_ascii=False)
-    if (min_price is not None and min_price < 0) or (max_price is not None and max_price < 0):
-        return json.dumps({"error": "价格不能为负数"}, ensure_ascii=False)
-    if min_price is not None and max_price is not None and min_price > max_price:
-        return json.dumps({"error": "最低价不能大于最高价"}, ensure_ascii=False)
+        # 价格参数校验
+        try:
+            min_price = float(min_price) if min_price not in (None, "") else None
+            max_price = float(max_price) if max_price not in (None, "") else None
+        except (ValueError, TypeError):
+            return json.dumps({"error": "价格参数必须是数字"}, ensure_ascii=False)
+        if (min_price is not None and min_price < 0) or (max_price is not None and max_price < 0):
+            return json.dumps({"error": "价格不能为负数"}, ensure_ascii=False)
+        if min_price is not None and max_price is not None and min_price > max_price:
+            return json.dumps({"error": "最低价不能大于最高价"}, ensure_ascii=False)
 
-    target = SMZDM_SEARCH_URL.replace("{query}", quote(query))
+        target = SMZDM_SEARCH_URL.replace("{query}", quote(query))
+        # 附加价格过滤（filters=price_option:min-max），与站点原生参数一致
+        price_filter = _build_price_filter(min_price, max_price)
+        if price_filter:
+            sep = "&" if "?" in target else "?"
+            target = f"{target}{sep}filters={price_filter}"
+        label = query
 
-    # 附加价格过滤（filters=price_option:min-max），与站点原生参数一致
-    price_filter = _build_price_filter(min_price, max_price)
-    if price_filter:
-        sep = "&" if "?" in target else "?"
-        target = f"{target}{sep}filters={price_filter}"
     try:
         response = requests.get(
             target, headers=_request_headers(), timeout=SMZDM_TIMEOUT
         )
     except Exception as e:
-        logger.warning("smzdm 搜索请求失败: %s", e)
+        logger.warning("smzdm 请求失败: %s", e)
         return json.dumps({
-            "query": query,
+            "query": label,
             "count": 0,
             "results": [],
             "note": f"请求什么值得买失败：{e}",
@@ -287,7 +337,7 @@ def search_deals(query, min_price=None, max_price=None):
     html = response.text
     if _looks_like_captcha(html):
         return json.dumps({
-            "query": query,
+            "query": label,
             "count": 0,
             "results": [],
             "note": "什么值得买要求人机验证，当前身份已失效。请在浏览器开发者工具中复制最新的 "
@@ -295,29 +345,31 @@ def search_deals(query, min_price=None, max_price=None):
         }, ensure_ascii=False)
     if response.status_code != 200 or not html:
         return json.dumps({
-            "query": query,
+            "query": label,
             "count": 0,
             "results": [],
-            "note": f"搜索页返回异常（HTTP {response.status_code}）。",
+            "note": f"页面返回异常（HTTP {response.status_code}）。",
         }, ensure_ascii=False)
 
     deals = _extract_deals(html, SMZDM_RESULT_COUNT, SMZDM_SUMMARY_LEN)
     if not deals:
         return json.dumps({
-            "query": query,
+            "query": label,
             "count": 0,
             "results": [],
-            "note": "搜索页已打开但未解析到商品卡片，可能是页面结构变化或该词无结果。",
+            "note": "页面已打开但未解析到商品卡片，可能是页面结构变化。",
         }, ensure_ascii=False)
 
     for i, d in enumerate(deals, 1):
         d["index"] = i
     result = {
-        "query": query,
+        "query": label,
         "count": len(deals),
         "source": "smzdm",
     }
-    if min_price is not None or max_price is not None:
+    if cat:
+        result["category"] = cat
+    elif min_price is not None or max_price is not None:
         result["price_range"] = {
             "min": min_price,
             "max": max_price,

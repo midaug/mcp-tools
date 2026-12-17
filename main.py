@@ -98,20 +98,21 @@ def fetch_url(url: str) -> TextContent:
 
 
 @mcp.tool()
-def smzdm_deals(query: str, min_price: Optional[float] = None, max_price: Optional[float] = None) -> TextContent:
-    """搜索什么值得买的历史优惠/好价，返回商品优惠信息列表。
+def smzdm_deals(query: str = None, min_price: Optional[float] = None,
+                max_price: Optional[float] = None, category: str = None) -> TextContent:
+    """查询什么值得买的优惠信息，支持关键词搜索和热门榜单两种模式。
 
-    适合查询"某商品历史低价/优惠价格/最近好价"，例如"降噪耳机 好价"、"戴森吹风机"。
     每条结果包含：标题、链接、现价、原价、优惠平台、发布时间、概览、值率。
-    若站点要求重新提供请求身份会给出明确提示。
 
     参数:
-        query: 要查询的商品名/关键词。
+        query: 搜索词，用于按关键词查询历史优惠/好价（如"戴森吹风机"）。榜单模式下可省略。
         min_price: 可选，最低价格；只传它表示价格不低于该值。
         max_price: 可选，最高价格；只传它表示价格不高于该值。两者同时传表示价格区间。
+        category: 可选，榜单分类。传了就返回该榜单热门推荐（无需 query）。可选值：
+            好价首页、24小时最热、12小时最热、绝对值、历史低价、热评好价。
     """
     try:
-        info = smzdm_tools.search_deals(query, min_price, max_price)
+        info = smzdm_tools.search_deals(query, min_price, max_price, category)
         return TextContent(type="text", text=info)
     except Exception as e:
         return TextContent(type="text", text=f"工具执行错误: {str(e)}")
