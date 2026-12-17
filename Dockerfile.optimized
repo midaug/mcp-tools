@@ -1,33 +1,43 @@
 # 多阶段构建以减小最终镜像大小
+# 基础镜像可通过 ARG 覆盖，默认使用内网镜像仓库的 python:3.13-alpine
+ARG PYTHON_IMAGE=hub.ds.100180.xyz:29443/python:3.13-alpine
 
-# 构建阶段
-FROM python:3.13-alpine as builder
+# ===== 构建阶段 =====
+FROM ${PYTHON_IMAGE} AS builder
 
-# 安装编译依赖
-RUN apk add --no-cache gcc musl-dev libffi-dev
+ARG APK_MIRROR=mirrors.aliyun.com
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
 
-# 设置工作目录
+ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
+    UV_INDEX_URL=${PIP_INDEX_URL} \
+    UV_DISABLE_CONCURRENT_INDEXES=1
+
+# 替换 apk 源并安装编译依赖
+RUN sed -i "s@dl-cdn.alpinelinux.org@${APK_MIRROR}@g" /etc/apk/repositories && \
+    apk add --no-cache gcc musl-dev libffi-dev
+
 WORKDIR /app
 
-# 安装 uv
-RUN pip install uv
+# 安装 uv（走 PIP_INDEX_URL）
+RUN pip install --no-cache-dir uv
 
-# 复制依赖文件
+# 复制依赖文件并安装到独立目录
 COPY pyproject.toml requirements.txt ./
-
-# 安装依赖到本地目录
 RUN uv pip install --no-cache-dir --target=/app/.packages -r requirements.txt
 
-# 运行阶段
-FROM python:3.13-alpine
+# ===== 运行阶段 =====
+FROM ${PYTHON_IMAGE}
 
-# 设置工作目录
-WORKDIR /app
+ARG APK_MIRROR=mirrors.aliyun.com
 
-# 设置环境变量
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app/.packages
+
+# 运行阶段同样切换到国内 apk 源（便于排查时装系统包）
+RUN sed -i "s@dl-cdn.alpinelinux.org@${APK_MIRROR}@g" /etc/apk/repositories
+
+WORKDIR /app
 
 # 复制已安装的包
 COPY --from=builder /app/.packages /app/.packages

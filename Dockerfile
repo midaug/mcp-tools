@@ -1,13 +1,22 @@
-# 使用官方 Python 运行时作为基础镜像，基于 Alpine Linux 以减小体积
-FROM python:3.13-alpine
+# 基础镜像可通过 ARG 覆盖，默认使用内网镜像仓库的 python:3.13-alpine
+ARG PYTHON_IMAGE=hub.ds.100180.xyz:29443/python:3.13-alpine
+FROM ${PYTHON_IMAGE}
+
+# apk / pip / uv 的软件源可通过 ARG 覆盖，默认使用国内镜像
+ARG APK_MIRROR=mirrors.aliyun.com
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_DISABLE_CONCURRENT_INDEXES=1 \
+    PIP_INDEX_URL=${PIP_INDEX_URL} \
+    UV_INDEX_URL=${PIP_INDEX_URL}
+
+# 将 Alpine 官方源替换为国内镜像（http/https 均可匹配）
+RUN sed -i "s@dl-cdn.alpinelinux.org@${APK_MIRROR}@g" /etc/apk/repositories
 
 # 设置工作目录
 WORKDIR /app
-
-# 设置环境变量
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    UV_DISABLE_CONCURRENT_INDEXES=1
 
 # 安装编译依赖（仅在构建期间需要）
 RUN apk add --no-cache gcc musl-dev libffi-dev
@@ -15,8 +24,8 @@ RUN apk add --no-cache gcc musl-dev libffi-dev
 # 复制项目依赖文件
 COPY pyproject.toml requirements.txt ./
 
-# 安装 uv 并使用它来安装项目依赖
-RUN pip install uv && \
+# 安装 uv 并使用它来安装项目依赖（pip/uv 均走 PIP_INDEX_URL）
+RUN pip install --no-cache-dir uv && \
     uv pip install --system --no-cache-dir -r requirements.txt
 
 # 复制项目源代码
