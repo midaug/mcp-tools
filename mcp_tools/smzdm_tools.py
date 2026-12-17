@@ -222,16 +222,55 @@ def _extract_deals(html, limit, summary_len):
     return deals
 
 
-def search_deals(query):
+def _build_price_filter(min_price, max_price):
+    """根据最低/最高价构造站点的 price_option 过滤片段。
+
+    站点格式：price_option:min-max（双边）、min-（仅最低）、-max（仅最高）。
+    """
+    def fmt(v):
+        # 整数不带小数点，避免 URL 里出现无意义的 .0
+        if v is None:
+            return ""
+        return str(int(v)) if float(v).is_integer() else str(v)
+
+    lo, hi = fmt(min_price), fmt(max_price)
+    if lo and hi:
+        return f"price_option:{lo}-{hi}"
+    if lo:
+        return f"price_option:{lo}-"
+    if hi:
+        return f"price_option:-{hi}"
+    return ""
+
+
+def search_deals(query, min_price=None, max_price=None):
     """搜索什么值得买历史优惠，返回结构化结果（JSON 字符串）。
 
     携带浏览器身份请求站内搜索页并解析商品卡片；身份失效时给出明确提示。
+    min_price / max_price 可选，用于按价格区间过滤结果。
     """
     query = (query or "").strip()
     if not query:
         return json.dumps({"error": "搜索词不能为空"}, ensure_ascii=False)
 
+    # 价格参数校验
+    try:
+        min_price = float(min_price) if min_price not in (None, "") else None
+        max_price = float(max_price) if max_price not in (None, "") else None
+    except (ValueError, TypeError):
+        return json.dumps({"error": "价格参数必须是数字"}, ensure_ascii=False)
+    if (min_price is not None and min_price < 0) or (max_price is not None and max_price < 0):
+        return json.dumps({"error": "价格不能为负数"}, ensure_ascii=False)
+    if min_price is not None and max_price is not None and min_price > max_price:
+        return json.dumps({"error": "最低价不能大于最高价"}, ensure_ascii=False)
+
     target = SMZDM_SEARCH_URL.replace("{query}", quote(query))
+
+    # 附加价格过滤（filters=price_option:min-max），与站点原生参数一致
+    price_filter = _build_price_filter(min_price, max_price)
+    if price_filter:
+        sep = "&" if "?" in target else "?"
+        target = f"{target}{sep}filters={price_filter}"
     try:
         response = requests.get(
             target, headers=_request_headers(), timeout=SMZDM_TIMEOUT
@@ -273,9 +312,15 @@ def search_deals(query):
 
     for i, d in enumerate(deals, 1):
         d["index"] = i
-    return json.dumps({
+    result = {
         "query": query,
         "count": len(deals),
         "source": "smzdm",
-        "results": deals,
-    }, ensure_ascii=False)
+    }
+    if min_price is not None or max_price is not None:
+        result["price_range"] = {
+            "min": min_price,
+            "max": max_price,
+        }
+    result["results"] = deals
+    return json.dumps(result, ensure_ascii=False)

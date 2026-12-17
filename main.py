@@ -1,4 +1,5 @@
 import os
+from typing import Optional
 
 from fastmcp import FastMCP
 from mcp.types import TextContent
@@ -97,18 +98,20 @@ def fetch_url(url: str) -> TextContent:
 
 
 @mcp.tool()
-def smzdm_deals(query: str) -> TextContent:
+def smzdm_deals(query: str, min_price: Optional[float] = None, max_price: Optional[float] = None) -> TextContent:
     """搜索什么值得买的历史优惠/好价，返回商品优惠信息列表。
 
     适合查询"某商品历史低价/优惠价格/最近好价"，例如"降噪耳机 好价"、"戴森吹风机"。
     每条结果包含：标题、链接、现价、原价、优惠平台、发布时间、概览、值率。
-    本工具模拟在站内搜索框输入关键词获取结果；若站点要求人机验证会给出明确提示。
+    若站点要求重新提供请求身份会给出明确提示。
 
     参数:
         query: 要查询的商品名/关键词。
+        min_price: 可选，最低价格；只传它表示价格不低于该值。
+        max_price: 可选，最高价格；只传它表示价格不高于该值。两者同时传表示价格区间。
     """
     try:
-        info = smzdm_tools.search_deals(query)
+        info = smzdm_tools.search_deals(query, min_price, max_price)
         return TextContent(type="text", text=info)
     except Exception as e:
         return TextContent(type="text", text=f"工具执行错误: {str(e)}")
