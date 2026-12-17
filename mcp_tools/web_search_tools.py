@@ -121,8 +121,11 @@ def fetch_web_content(url, timeout=FETCH_TIMEOUT):
         text = ' '.join(chunk for chunk in chunks if chunk)
 
         # 在句末标点处断行，让正文有段落结构，便于模型阅读。
-        # "9~13℃" 这类紧凑数据内部无句末标点，不会被拆散。
-        text = re.sub(r"([。！？!?])", r"\1\n", text)
+        # 中文：。！？ 直接断行（"9~13℃" 内部无句末标点，不会被拆散）。
+        # 英文：仅当句号后接空格+大写字母才断，避免拆开 3.14 / example.com /
+        #       v2.13.1 / U.S.A. 这类小数、域名、版本号和缩写。
+        text = re.sub(r"([。！？])", r"\1\n", text)
+        text = re.sub(r"(?<![A-Z])\.(?=\s+[A-Z])", ".\n", text)
         text = '\n'.join(part.strip() for part in text.splitlines() if part.strip())
 
         if len(text) > limit:
