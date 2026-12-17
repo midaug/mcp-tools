@@ -66,6 +66,7 @@ docker compose up -d --build
 |------|--------|------|
 | `SEARXNG_HOST` | `http://localhost:8080` | SearXNG 服务地址（需支持 `?format=json`） |
 | `SEARXNG_SNIPPET_LEN` | `300` | 搜索摘要截断字符数，范围 50–2000；当前 compose 配为 `500` |
+| `SEARXNG_ENGINES` | `bing` | SearXNG 只启用指定引擎（逗号分隔）。默认仅 bing，避免 baidu/google/duckduckgo 等被封或超时的引擎把单次请求拖到十几秒；留空则不限制 |
 | `SEARXNG_COUNT` | `8` | 每次搜索返回条数，范围 1–20 |
 | `SEARXNG_LANGUAGE` | `zh` | 搜索语言 |
 | `SEARCH_BROWSER_FALLBACK` | `1` | 浏览器搜索通道：与 SearXNG 并行检索公开搜索页（`1` 开 / `0` 关，关闭则仅用 SearXNG 单路） |

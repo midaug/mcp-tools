@@ -46,6 +46,12 @@ SEARCH_BROWSER_FALLBACK = os.getenv("SEARCH_BROWSER_FALLBACK", "1").lower() not 
 # 实测二者同时出现会把 cn.bing.com 切到"国际版"索引，中文长尾查询返回空/泛化结果；
 # 只用纯 q（bing 自动识别为国内版）才能得到与浏览器一致的正确结果。
 SEARCH_FALLBACK_URL = os.getenv("SEARCH_FALLBACK_URL", "https://cn.bing.com/search?q={query}")
+# SearXNG 只启用指定引擎（逗号分隔）。默认仅 bing：
+# SearXNG 会等所有启用引擎返回/超时后才汇总，若开启十几个引擎，其中 baidu/google/
+# duckduckgo 等被封或超时的引擎会把单次请求拖到 15 秒以上，导致并行搜索里这一路
+# 总是超时被丢弃。限定为稳定可用的 bing 后，单次请求约 0.2 秒即可返回。
+# 需要多引擎时按需覆盖，例如 SEARXNG_ENGINES=bing,duckduckgo；留空则不限制。
+SEARXNG_ENGINES = os.getenv("SEARXNG_ENGINES", "bing").strip()
 # 并行搜索最终返回的结果条数（两路合并去重后截取，默认 16）
 try:
     SEARCH_RESULT_COUNT = int(os.getenv("SEARCH_RESULT_COUNT", "16") or 16)
@@ -542,6 +548,9 @@ def _search_via_searxng(query, count, limit, language, timeout=30):
     """SearXNG 单路搜索，返回 [{title,url,snippet,source}, ...]；失败抛异常由调用方处理。"""
     searxng_host = os.getenv("SEARXNG_HOST", "http://localhost:8080")
     params = {"q": query, "format": "json", "count": count, "language": language}
+    # 限定引擎，避免被封/超时的引擎把整次请求拖垮（见 SEARXNG_ENGINES 说明）
+    if SEARXNG_ENGINES:
+        params["engines"] = SEARXNG_ENGINES
     response = requests.get(f"{searxng_host}/search", params=params, timeout=timeout)
     if response.status_code != 200:
         raise RuntimeError(f"搜索服务请求失败，状态码: {response.status_code}")
