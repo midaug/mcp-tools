@@ -7,7 +7,7 @@ import socket
 import threading
 import queue
 from collections import namedtuple
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote
 
 import requests
 import urllib3
@@ -38,6 +38,22 @@ logger = logging.getLogger(__name__)
 FETCH_SMART_EXTRACT = os.getenv("FETCH_SMART_EXTRACT", "1").lower() not in ("0", "false", "no")
 # 是否启用浏览器渲染兜底（默认开，可用环境变量关闭）
 FETCH_BROWSER_FALLBACK = os.getenv("FETCH_BROWSER_FALLBACK", "1").lower() not in ("0", "false", "no")
+# 是否启用浏览器搜索通道：并行模式下作为主力搜索源之一与 SearXNG 同时检索（默认开）
+# 设为 0 则退回仅使用 SearXNG 单路。
+SEARCH_BROWSER_FALLBACK = os.getenv("SEARCH_BROWSER_FALLBACK", "1").lower() not in ("0", "false", "no")
+# 浏览器搜索使用的搜索引擎入口（默认国内可直连的 cn.bing.com）
+SEARCH_FALLBACK_URL = os.getenv("SEARCH_FALLBACK_URL", "https://cn.bing.com/search?q={query}&mkt=zh-CN&setlang=zh-hans")
+# 并行搜索最终返回的结果条数（两路合并去重后截取，默认 16）
+try:
+    SEARCH_RESULT_COUNT = int(os.getenv("SEARCH_RESULT_COUNT", "16") or 16)
+except ValueError:
+    SEARCH_RESULT_COUNT = 16
+SEARCH_RESULT_COUNT = max(1, min(SEARCH_RESULT_COUNT, 40))
+# 并行搜索时等待 SearXNG 路的最长时间（秒）；超时则放弃该路，只用浏览器路结果
+try:
+    SEARCH_SX_TIMEOUT = float(os.getenv("SEARCH_SX_TIMEOUT", "6") or 6)
+except ValueError:
+    SEARCH_SX_TIMEOUT = 6.0
 # 静态提取正文少于该字符数时，才尝试浏览器渲染（避免正常页面都走慢路径）
 try:
     BROWSER_MIN_TEXT = int(os.getenv("FETCH_BROWSER_MIN_TEXT", "200") or 200)
@@ -240,7 +256,11 @@ def _browser_worker(req_q):
         item = req_q.get()
         if item is None:  # 停止信号
             break
-        url, timeout, result_q = item
+        if len(item) == 4:
+            url, timeout, result_q, wait_fast = item
+        else:
+            url, timeout, result_q = item
+            wait_fast = False
         html = ""
         try:
             if browser is None:
@@ -262,10 +282,17 @@ def _browser_worker(req_q):
             ))
             page = context.new_page()
             page.goto(url, timeout=timeout * 1000, wait_until="domcontentloaded")
-            try:
-                page.wait_for_load_state("networkidle", timeout=min(timeout * 1000, 8000))
-            except Exception:
-                pass
+            if wait_fast:
+                # 搜索结果页多为服务端渲染，短暂等待让列表填充即可，省去 networkidle 长等待
+                try:
+                    page.wait_for_timeout(1000)
+                except Exception:
+                    pass
+            else:
+                try:
+                    page.wait_for_load_state("networkidle", timeout=min(timeout * 1000, 8000))
+                except Exception:
+                    pass
             html = page.content()
             context.close()
         except Exception as e:
@@ -291,8 +318,11 @@ def _browser_worker(req_q):
             pass
 
 
-def _render_with_browser(url, timeout=BROWSER_TIMEOUT):
-    """在后台线程渲染页面，返回渲染后的 HTML；失败返回空字符串。"""
+def _render_with_browser(url, timeout=BROWSER_TIMEOUT, wait_fast=False):
+    """在后台线程渲染页面，返回渲染后的 HTML；失败返回空字符串。
+
+    wait_fast=True 时跳过 networkidle 等待，适合服务端渲染的搜索结果页。
+    """
     global _browser_thread, _browser_req_queue
     if not HAS_PLAYWRIGHT:
         return ""
@@ -311,7 +341,7 @@ def _render_with_browser(url, timeout=BROWSER_TIMEOUT):
             _browser_thread.start()
 
     result_q = queue.Queue(maxsize=1)
-    _browser_req_queue.put((url, timeout, result_q))
+    _browser_req_queue.put((url, timeout, result_q, wait_fast))
     try:
         return result_q.get(timeout=timeout + 10) or ""
     except queue.Empty:
@@ -421,63 +451,226 @@ def fetch_web_content(url, timeout=FETCH_TIMEOUT):
         return FetchResult("", ERR_NETWORK)
 
 
-def search(query: str, count: int = 0) -> str:
-    """调用 SearXNG 搜索，返回精简的标题/链接/摘要列表（不抓取网页正文）。
+def _clean_bing_url(url):
+    """把 bing 的跳转链接还原成真实地址；普通直链原样返回。
 
-    count <= 0 时取 SEARXNG_COUNT，默认 8，夹到 1..20。
-    摘要长度由环境变量 SEARXNG_SNIPPET_LEN 决定，默认 300，夹到 50..2000。
+    bing 部分结果的 href 形如 /ck/a?...&u=a1<base64url>，真实地址藏在 u 参数里。
     """
+    if not url:
+        return url
+    if url.startswith("/ck/a?") or "/ck/a?" in url:
+        try:
+            from urllib.parse import urlparse as _up, parse_qs as _pq
+            full = url if url.startswith("http") else "https://cn.bing.com" + url
+            u = _pq(_up(full).query).get("u", [""])[0]
+            if u.startswith("a1") and len(u) > 2:
+                raw = u[2:] + "=" * (-len(u[2:]) % 4)
+                import base64
+                decoded = base64.urlsafe_b64decode(raw).decode("utf-8", "ignore")
+                if decoded.startswith(("http://", "https://")):
+                    return decoded
+        except Exception:
+            pass
+    return url
+
+
+def _search_source_label():
+    """从浏览器检索入口推导来源标签，如 browser:cn.bing.com。"""
     try:
-        searxng_host = os.getenv("SEARXNG_HOST", "http://localhost:8080")
-        if count <= 0:
-            try:
-                count = int(os.getenv("SEARXNG_COUNT", str(DEFAULT_COUNT)))
-            except ValueError:
-                count = DEFAULT_COUNT
-        count = max(1, min(count, MAX_RESULTS))
+        host = urlparse(SEARCH_FALLBACK_URL).hostname or "browser"
+    except Exception:
+        host = "browser"
+    return f"browser:{host}"
 
-        limit = _env_limit("SEARXNG_SNIPPET_LEN", DEFAULT_SNIPPET_LEN,
-                           MIN_SNIPPET_LEN, MAX_SNIPPET_LEN)
 
-        language = os.getenv("SEARXNG_LANGUAGE", "zh")
-        params = {
-            "q": query,
-            "format": "json",
-            "count": count,
-            "language": language,
-        }
-        response = requests.get(f"{searxng_host}/search", params=params, timeout=30)
+def _parse_bing_html(html, limit, source):
+    """解析 bing 结果页 HTML，返回 [{title,url,snippet,source}, ...]（不含 index）。"""
+    soup = BeautifulSoup(html, 'html.parser')
+    parsed = []
+    for li in soup.select("li.b_algo"):
+        h2 = li.select_one("h2")
+        a = h2.select_one("a") if h2 else li.select_one("h2 a")
+        if not a:
+            continue
+        title = a.get_text(" ", strip=True)
+        url = _clean_bing_url((a.get("href") or "").strip())
+        if not title or not url or not _is_safe_url(url):
+            continue
+        cap = li.select_one(".b_caption p") or li.select_one("p")
+        snippet = cap.get_text(" ", strip=True) if cap else ""
+        if len(snippet) > limit:
+            snippet = snippet[:limit] + "..."
+        parsed.append({"title": title, "url": url, "snippet": snippet, "source": source})
+    return parsed
 
-        if response.status_code != 200:
+
+def _search_via_browser(query, count, limit):
+    """浏览器搜索：用无头浏览器渲染 cn.bing.com 结果页并解析。
+
+    结果页每页约 10 条且翻页参数不生效，只取首页。
+    复用 fetch_url 的进程级 Playwright 线程，不额外启动浏览器进程。
+    失败时返回已拿到的部分结果或空列表。
+    """
+    if not HAS_PLAYWRIGHT:
+        return []
+    label = _search_source_label()
+    parsed = []
+    # bing 结果页每页约 10 条，且该入口的翻页参数不生效（各页内容相同），
+    # 故只取首页，避免无谓等待。快速渲染模式下约 1 秒完成。
+    for first in (1,):
+        if len(parsed) >= count:
+            break
+        base = SEARCH_FALLBACK_URL.replace("{query}", quote(query))
+        sep = "&" if "?" in base else "?"
+        target = f"{base}{sep}first={first}"
+        # 导航前校验，防止配置被改成内网地址时触发 SSRF
+        if not _is_safe_url(target):
+            logger.warning("浏览器搜索 URL 未通过安全校验: %s", target)
+            break
+        html = _render_with_browser(target, timeout=BROWSER_TIMEOUT, wait_fast=True)
+        if not html:
+            logger.warning("浏览器搜索未获取到页面: %s", target)
+            break
+        try:
+            page_results = _parse_bing_html(html, limit, label)
+        except Exception as e:
+            logger.warning("浏览器搜索解析失败: %s", e)
+            break
+        if not page_results:
+            break
+        parsed.extend(page_results)
+    return parsed[:count]
+
+
+def _search_via_searxng(query, count, limit, language, timeout=30):
+    """SearXNG 单路搜索，返回 [{title,url,snippet,source}, ...]；失败抛异常由调用方处理。"""
+    searxng_host = os.getenv("SEARXNG_HOST", "http://localhost:8080")
+    params = {"q": query, "format": "json", "count": count, "language": language}
+    response = requests.get(f"{searxng_host}/search", params=params, timeout=timeout)
+    if response.status_code != 200:
+        raise RuntimeError(f"搜索服务请求失败，状态码: {response.status_code}")
+    data = response.json()
+    parsed = []
+    for item in data.get("results", [])[:count]:
+        snippet = (item.get("content") or "").strip()
+        if len(snippet) > limit:
+            snippet = snippet[:limit] + "..."
+        engine = item.get("engine") or "searxng"
+        parsed.append({
+            "title": item.get("title", ""),
+            "url": item.get("url", ""),
+            "snippet": snippet,
+            "source": f"searxng:{engine}",
+        })
+    return parsed
+
+
+def _merge_results(*batches):
+    """合并多路结果：按 URL 去重，交错取用（各路均衡），保证来源多样性。"""
+    seen = set()
+    merged = []
+    max_len = max((len(b) for b in batches), default=0)
+    for i in range(max_len):
+        for batch in batches:
+            if i >= len(batch):
+                continue
+            item = batch[i]
+            key = (item.get("url") or "").rstrip("/").lower()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+    return merged
+
+
+def search(query: str, count: int = 0) -> str:
+    """并行调用 SearXNG 与浏览器检索，合并去重后返回精简的标题/链接/摘要列表。
+
+    两路搜索同时进行：SearXNG 与无头浏览器检索公开搜索页（bing）。
+    结果按 URL 去重、交错合并，最终返回条数由 SEARCH_RESULT_COUNT 决定（默认 16）。
+    摘要长度由 SEARXNG_SNIPPET_LEN 决定，默认 300，夹到 50..2000。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    limit = _env_limit("SEARXNG_SNIPPET_LEN", DEFAULT_SNIPPET_LEN,
+                       MIN_SNIPPET_LEN, MAX_SNIPPET_LEN)
+    language = os.getenv("SEARXNG_LANGUAGE", "zh")
+    # 两路结果常同源（都来自 bing 系），去重会缩水，故每路多取候选留余量
+    candidate = max(SEARCH_RESULT_COUNT * 2, 20)
+
+    def run_searxng():
+        try:
+            return _search_via_searxng(query, candidate, limit, language,
+                                       timeout=SEARCH_SX_TIMEOUT)
+        except Exception as e:
+            logger.warning("SearXNG 搜索失败: %s", e)
+            return []
+
+    def run_browser():
+        try:
+            return _search_via_browser(query, candidate, limit)
+        except Exception as e:
+            logger.warning("浏览器搜索失败: %s", e)
+            return []
+
+    try:
+        sx_results = []
+        br_results = []
+        # 两路并行：浏览器路走专用 Playwright 后台线程，SearXNG 路为独立 HTTP 请求，
+        # 二者互不阻塞；浏览器通道关闭时仅跑 SearXNG 单路。
+        if SEARCH_BROWSER_FALLBACK and HAS_PLAYWRIGHT:
+            from concurrent.futures import TimeoutError as FutureTimeout
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                sx_future = pool.submit(run_searxng)
+                br_future = pool.submit(run_browser)
+                # 两路并行，但 SearXNG 上游慢时不等它拖累整体：超时即放弃该路，
+                # 用已返回的浏览器路结果作答（browser 路通常 1-3 秒）。
+                try:
+                    sx_results = sx_future.result(timeout=SEARCH_SX_TIMEOUT)
+                except FutureTimeout:
+                    logger.warning("SearXNG 路超时(>%ss)，本轮仅用浏览器路结果", SEARCH_SX_TIMEOUT)
+                    sx_future.cancel()
+                    sx_results = []
+                br_results = br_future.result()
+        else:
+            sx_results = run_searxng()
+
+        merged = _merge_results(br_results, sx_results)
+        results = merged[:SEARCH_RESULT_COUNT]
+        for idx, item in enumerate(results, 1):
+            item["index"] = idx
+
+        if not results:
             return json.dumps({
-                "error": f"搜索服务请求失败，状态码: {response.status_code}",
                 "query": query,
+                "count": 0,
+                "source": "none",
+                "snippet_limit": limit,
+                "hint": "未获取到搜索结果，请换用不同的关键词重试。",
+                "results": [],
             }, ensure_ascii=False)
 
-        data = response.json()
-        results = []
-        for item in data.get("results", [])[:count]:
-            snippet = (item.get("content") or "").strip()
-            if len(snippet) > limit:
-                snippet = snippet[:limit] + "..."
-            results.append({
-                "index": len(results) + 1,
-                "title": item.get("title", ""),
-                "url": item.get("url", ""),
-                "snippet": snippet,
-            })
+        # 汇总每条结果实际采用的来源（去重后两路可能只保留其中一路）
+        adopted = {}
+        for item in results:
+            s = item.get("source", "unknown")
+            adopted[s] = adopted.get(s, 0) + 1
 
         return json.dumps({
             "query": query,
             "count": len(results),
+            "source": "merged",
+            "sources": {
+                "searxng_candidates": len(sx_results),
+                "browser_candidates": len(br_results),
+                "adopted": adopted,
+            },
             "snippet_limit": limit,
-            "hint": "以上仅为搜索摘要。若需某网页的完整正文，"
-                    "请调用 fetch_url 并传入对应的 url 进行深入阅读。",
+            "hint": "以上仅为搜索摘要。每条结果的 source 字段标明其采用来源；"
+                    "若需某网页的完整正文，请调用 fetch_url 并传入对应的 url 进行深入阅读。",
             "results": results,
         }, ensure_ascii=False)
 
-    except requests.exceptions.RequestException as e:
-        return json.dumps({"error": f"搜索请求异常: {str(e)}", "query": query}, ensure_ascii=False)
     except Exception as e:
         return json.dumps({"error": f"搜索处理异常: {str(e)}", "query": query}, ensure_ascii=False)
 

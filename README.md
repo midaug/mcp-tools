@@ -68,6 +68,10 @@ docker compose up -d --build
 | `SEARXNG_SNIPPET_LEN` | `300` | 搜索摘要截断字符数，范围 50–2000；当前 compose 配为 `500` |
 | `SEARXNG_COUNT` | `8` | 每次搜索返回条数，范围 1–20 |
 | `SEARXNG_LANGUAGE` | `zh` | 搜索语言 |
+| `SEARCH_BROWSER_FALLBACK` | `1` | 浏览器搜索通道：与 SearXNG 并行检索公开搜索页（`1` 开 / `0` 关，关闭则仅用 SearXNG 单路） |
+| `SEARCH_RESULT_COUNT` | `16` | 并行搜索合并去重后返回的结果条数上限，范围 1–40；实际条数取决于搜索源返回的不同结果数（当前数据源约 10 条） |
+| `SEARCH_SX_TIMEOUT` | `6` | 并行搜索时等待 SearXNG 路的最长秒数，超时则放弃该路、只用浏览器路结果，避免被慢路拖累 |
+| `SEARCH_FALLBACK_URL` | `https://cn.bing.com/search?q={query}&mkt=zh-CN&setlang=zh-hans` | 浏览器检索的搜索页模板，`{query}` 会被替换为搜索词；需指向公网可访问地址 |
 | `FETCH_MAX_LENGTH` | `4000` | `fetch_url` 正文截断字符数，范围 500–50000；当前 compose 配为 `6000` |
 | `FETCH_TIMEOUT` | `8` | `fetch_url` 单次请求超时秒数，慢站点可调大 |
 | `FETCH_ALLOW_INSECURE_SSL` | `1` | SSL 证书校验失败时是否降级为不校验证书重试（`1` 开 / `0` 关）；不少站点证书链不全，开启可正常抓取 |
@@ -79,6 +83,10 @@ docker compose up -d --build
 | `MCP_PORT` | `8000` | 监听端口 |
 | `MCP_TRANSPORT` | `http` | 传输方式：`http` / `stdio` / `sse` |
 | `MCP_AUTH_TOKEN` | 空 | 设置后启用 Bearer Token 鉴权，客户端需带 `Authorization: Bearer <token>`；不设置则不鉴权 |
+
+### 搜索策略
+
+`web_search` 同时从 SearXNG 与内置浏览器检索的公开搜索页两路获取候选结果，两路并行互不阻塞；结果按链接去重、交错合并后返回，上限由 `SEARCH_RESULT_COUNT` 控制（默认 16）。实际条数取决于搜索源返回的不同链接数。每条结果的 `source` 字段标明其采用来源（如 `searxng:bing`、`browser:cn.bing.com`），响应中的 `sources` 字段汇总两路候选数与各自被采用的条数。当其中一路质量不佳或不可用时，另一路仍能返回有效结果。返回的仅是标题、链接和简短摘要，需要正文时请调用 `fetch_url`。
 
 ## 安全说明
 
@@ -113,7 +121,7 @@ docker compose up -d --build
 main.py                       # MCP 服务入口与工具注册
 mcp_tools/
   ├── time_tools.py           # 日历/农历/日期计算
-  └── web_search_tools.py     # SearXNG 搜索与网页正文抓取
+  └── web_search_tools.py     # 并行搜索（SearXNG + 浏览器）与网页正文抓取
 requirements.txt              # 运行依赖
 pyproject.toml / uv.lock      # 项目元数据与锁定依赖
 Dockerfile / Dockerfile.optimized
