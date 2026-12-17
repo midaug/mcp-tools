@@ -1,30 +1,29 @@
 """什么值得买（smzdm）历史优惠搜索。
 
-思路与 web_search 的浏览器路一致：模拟真实用户打开精选首页，在搜索框输入关键词并
-触发搜索，再解析结果页的商品卡片。这样比直接拼搜索链接更接近真实浏览行为。
+携带浏览器身份（Cookie 与请求头）请求站内搜索结果页，解析商品卡片。
+站点对请求身份有校验，身份过期（返回人机验证页）时给出明确提示，
+可通过环境变量 SMZDM_COOKIE 更新身份后重试。
 
 返回字段：标题、链接、现价、原价、优惠平台/商城、发布时间、概览、值率等。
-若站点对当前出口返回人机验证页，会给出明确提示而不是空结果。
 """
 
 import json
 import logging
 import os
+from urllib.parse import quote
 
+import requests
 from bs4 import BeautifulSoup
-
-from . import web_search_tools as wst
 
 logger = logging.getLogger(__name__)
 
-# 起始页与交互配置（可通过环境变量覆盖，便于站点改版时快速适配）
-SMZDM_HOME = os.getenv("SMZDM_HOME", "https://www.smzdm.com/jingxuan/")
 # 搜索结果条数上限
 try:
     SMZDM_RESULT_COUNT = int(os.getenv("SMZDM_RESULT_COUNT", "12") or 12)
 except ValueError:
     SMZDM_RESULT_COUNT = 12
 SMZDM_RESULT_COUNT = max(1, min(SMZDM_RESULT_COUNT, 30))
+
 # 概览截断长度
 try:
     SMZDM_SUMMARY_LEN = int(os.getenv("SMZDM_SUMMARY_LEN", "160") or 160)
@@ -32,21 +31,64 @@ except ValueError:
     SMZDM_SUMMARY_LEN = 160
 SMZDM_SUMMARY_LEN = max(40, min(SMZDM_SUMMARY_LEN, 1000))
 
-# 交互配置：打开首页 -> 在搜索框输入 -> 点击搜索按钮（会打开新标签页承载结果）
-INTERACT_CFG = {
-    "input_selector": ".header-search__input",
-    "submit_selector": ".header-search__btn",
-    "submit": "click",
-    "new_tab": True,
-    "wait_ms": 2500,
-}
-# 站点改版后输入框/按钮选择器可通过环境变量覆盖（逗号分隔多个候选）
-_input_env = os.getenv("SMZDM_INPUT_SELECTOR", "").strip()
-if _input_env:
-    INTERACT_CFG["input_selector"] = _input_env
-_submit_env = os.getenv("SMZDM_SUBMIT_SELECTOR", "").strip()
-if _submit_env:
-    INTERACT_CFG["submit_selector"] = _submit_env
+# 搜索入口模板
+SMZDM_SEARCH_URL = os.getenv(
+    "SMZDM_SEARCH_URL",
+    "https://search.smzdm.com/?s={query}&channel_id=haojia&v=b&mx_v=b",
+)
+
+# 浏览器身份 Cookie。站点对请求身份有校验，失效时从浏览器开发者工具
+# 复制一份新的 Cookie，填入环境变量 SMZDM_COOKIE（或更新下方默认值）。
+DEFAULT_COOKIE = (
+    "r_sort_type=score; __ckguid=Can3wKYbCV9lx8A7qgOrlQ6; "
+    "device_id=213070643317852478996480501ec013ae9ce682f9e9a6403e6d669562; "
+    "homepage_sug=a; index_feed_column_type=old; "
+    "Hm_lvt_9b7ac3d38f30fe89ff0b8a0546904e58=1794806246; "
+    "ss_ab=ss61; ssmx_ab=mxss66; follow_feed_sort=recommend; upgrade_guide=1; "
+    "s_his=%E5%90%B8%E9%A1%B6%E7%81%AF%2C%E5%8D%8E%E4%B8%BAnova16ultra%2C%E5%8D%8E%E4%B8%BA%E6%89%8B%E7%8E%AF11%E8%BF%98%E6%98%AF%E5%B0%8F%E7%B1%B3%E6%89%8B%E7%8E%AF10%E5%A5%BD%2C%E5%90%B8%E9%A1%B6%E7%81%AF%20%E5%85%A8%E5%85%89%E8%B0%B1%2C%E5%8D%8E%E4%B8%BAnova15ultra; "
+    "sensorsdata2015jssdkcross=%7B%22distinct_id%22%3A%221979c0c12541217-0f8e4ade5bb97d-7e433c49-2073600-1979c0c12552e18%22%2C%22first_id%22%3A%22%22%2C%22props%22%3A%7B%22%24latest_traffic_source_type%22%3A%22%E7%9B%B4%E6%8E%A5%E6%B5%81%E9%87%8F%22%2C%22%24latest_search_keyword%22%3A%22%E6%9C%AA%E5%8F%96%E5%88%B0%E5%80%BC_%E7%9B%B4%E6%8E%A5%E6%89%93%E5%BC%80%22%2C%22%24latest_referrer%22%3A%22%22%2C%22%24latest_landing_page%22%3A%22https%3A%2F%2Fsearch.smzdm.com%2F%3Fs%3D%E5%8D%8E%E4%B8%BAnova15ultra%26channel_id%3Dhaojia%26v%3Db%26mx_v%3Db%22%7D%2C%22identities%22%3A%22eyIkaWRlbnRpdHlfY29va2llX2lkIjoiMTk3OWMwYzEyNTQxMjE3LTBmOGU0YWRlNWJiOTdkLTdlNDMzYzQ5LTIwNzM2MDAtMTk3OWMwYzEyNTUyZTE4In0%3D%22%2C%22history_login_id%22%3A%7B%22name%22%3A%22%22%2C%22value%22%3A%22%22%7D%2C%22%24device_id%22%3A%221979c0c12541217-0f8e4ade5bb97d-7e433c49-2073600-1979c0c12552e18%22%7D; "
+    "w_tsfp=ltvuV0MF2utBvS0Q4K3slE2nETojdDA4h0wpEaR0f5thQLErU5mM1oN6ucvxN3fb4sxnvd7DsZoyJTLYCJI3dwNCRp+Xc4hAiFvBx9JzjdpAUhJgRJzbWFFKcbgnvWJGfnhCNxS00jA8eIUd379yilkMsyN1zap3TO14fstJ019E6KDQmI5uDW3HlFWQRzaLbjcMcuqPr6g18L5a5Tbf4VvzLgp0ArgR1EeW3S4fWy135ULuJ+oPMkiscZioSqA="
+)
+SMZDM_COOKIE = os.getenv("SMZDM_COOKIE", DEFAULT_COOKIE).strip()
+
+# 请求身份需与 Cookie 保持一致
+DEFAULT_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36 Edg/152.0.0.0"
+)
+SMZDM_UA = os.getenv("SMZDM_UA", DEFAULT_UA).strip()
+
+try:
+    SMZDM_TIMEOUT = float(os.getenv("SMZDM_TIMEOUT", "20") or 20)
+except ValueError:
+    SMZDM_TIMEOUT = 20.0
+
+
+def _request_headers():
+    """构造与浏览器身份匹配的请求头。"""
+    return {
+        "accept": (
+            "text/html,application/xhtml+xml,application/xml;q=0.9,"
+            "image/avif,image/webp,image/apng,*/*;q=0.8,"
+            "application/signed-exchange;v=b3;q=0.7"
+        ),
+        "accept-language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+        "cache-control": "no-cache",
+        "cookie": SMZDM_COOKIE,
+        "dnt": "1",
+        "pragma": "no-cache",
+        "priority": "u=0, i",
+        "sec-ch-ua": '"Chromium";v="152", "Not?A_Brand";v="24", "Microsoft Edge";v="152"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"macOS"',
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-site": "same-origin",
+        "sec-fetch-user": "?1",
+        "upgrade-insecure-requests": "1",
+        "user-agent": SMZDM_UA,
+        "referer": "https://www.smzdm.com/jingxuan/",
+    }
 
 
 def _looks_like_captcha(html):
@@ -78,7 +120,6 @@ def _extract_deals(html, limit, summary_len):
     soup = BeautifulSoup(html, "html.parser")
     deals = []
 
-    # 卡片容器：多种模板的并集，后续按最针对性的选择器取字段（取不到就跳过该条）
     card_selectors = (
         "article[class*=feed-horizontal-card], "
         "article.feed-operate-item, "
@@ -87,7 +128,6 @@ def _extract_deals(html, limit, summary_len):
         "[class*=feed-block]"
     )
     cards = soup.select(card_selectors)
-    # 去重（并集选择器通常已去重，这里按对象 id 再兜底一次）
     seen_card = set()
     unique_cards = []
     for c in cards:
@@ -99,7 +139,6 @@ def _extract_deals(html, limit, summary_len):
     cards = unique_cards
 
     for card in cards:
-        # 标题与详情链接
         title_el = card.select_one(
             ".feed-horizontal-card__title-link, "
             ".feed-operate-item__link, "
@@ -120,7 +159,6 @@ def _extract_deals(html, limit, summary_len):
         elif url.startswith("/"):
             url = "https://www.smzdm.com" + url
 
-        # 现价：优先横版卡的 main（拼接整数+小数），否则普通卡片 price-main
         price_main = card.select_one(
             ".feed-deal-price__main, .feed-operate-item__price-main, "
             "[class*=price-main], [class*=price__main]"
@@ -130,30 +168,31 @@ def _extract_deals(html, limit, summary_len):
             coin = price_main.select_one("[class*=coin]")
             integer = price_main.select_one("[class*=integer]")
             decimal = price_main.select_one("[class*=decimal]")
-            num = (integer.get_text(strip=True) if integer else "") + (decimal.get_text(strip=True) if decimal else "")
-            if num:
-                price = (coin.get_text(strip=True) if coin else "¥") + num
-            else:
-                price = price_main.get_text(" ", strip=True)
+            num = ""
+            if integer:
+                num += integer.get_text(strip=True)
+            if decimal:
+                num += decimal.get_text(strip=True)
+            price = ((coin.get_text(strip=True) if coin else "¥") + num) if num else price_main.get_text(" ", strip=True)
         if not price:
-            price = _first_text(card, [".feed-operate-item__price", "[class*=price]"])
+            price = _first_text(card, [
+                ".feed-operate-item__price", "[class*=price]",
+            ])
 
-        # 原价
-        original = _first_text(card, [".feed-deal-price__original", "[class*=price__original]", "[class*=original]"])
+        original = _first_text(card, [
+            ".feed-deal-price__original", "[class*=price__original]", "[class*=original]",
+        ])
 
-        # 优惠平台/商城
         platform = _first_text(card, [
             ".feed-horizontal-deal-card__mall", "[class*=deal-card__mall]",
             "[class*=mall]", "[class*=merchant]",
         ])
 
-        # 发布时间
         pubtime = _first_text(card, [
             ".feed-horizontal-card__time", "[class*=card__time]",
             "[class*=publish-time]", "[class*=time]",
         ])
 
-        # 概览：优先 title 属性（全文），再退 text
         summary = _first_text(card, [
             ".feed-horizontal-card__summary", "[class*=card__summary]",
             "[class*=summary]", "[class*=descripe]",
@@ -161,7 +200,6 @@ def _extract_deals(html, limit, summary_len):
         if len(summary) > summary_len:
             summary = summary[:summary_len] + "..."
 
-        # 值率（可选）
         vote = ""
         vote_el = card.select_one("[class*=feed-vote__trigger]")
         if vote_el:
@@ -187,33 +225,41 @@ def _extract_deals(html, limit, summary_len):
 def search_deals(query):
     """搜索什么值得买历史优惠，返回结构化结果（JSON 字符串）。
 
-    流程：打开精选首页 -> 搜索框输入 query -> 点击搜索按钮（新标签页）-> 解析商品卡片。
-    若返回人机验证页或无法取得结果，给出明确的中文提示。
+    携带浏览器身份请求站内搜索页并解析商品卡片；身份失效时给出明确提示。
     """
     query = (query or "").strip()
     if not query:
         return json.dumps({"error": "搜索词不能为空"}, ensure_ascii=False)
 
-    if not wst.HAS_PLAYWRIGHT:
-        return json.dumps({"error": "浏览器组件不可用，无法执行交互式搜索"}, ensure_ascii=False)
+    target = SMZDM_SEARCH_URL.replace("{query}", quote(query))
+    try:
+        response = requests.get(
+            target, headers=_request_headers(), timeout=SMZDM_TIMEOUT
+        )
+    except Exception as e:
+        logger.warning("smzdm 搜索请求失败: %s", e)
+        return json.dumps({
+            "query": query,
+            "count": 0,
+            "results": [],
+            "note": f"请求什么值得买失败：{e}",
+        }, ensure_ascii=False)
 
-    html = wst.interactive_search_html(
-        SMZDM_HOME, query, INTERACT_CFG, timeout=wst.BROWSER_TIMEOUT
-    )
+    html = response.text
     if _looks_like_captcha(html):
         return json.dumps({
             "query": query,
             "count": 0,
             "results": [],
-            "note": "什么值得买对当前出口返回了人机验证页，本轮未能取得搜索结果。请稍后重试，"
-                    "或在网络环境允许的机器上部署本服务。",
+            "note": "什么值得买要求人机验证，当前身份已失效。请在浏览器开发者工具中复制最新的 "
+                    "Cookie，通过环境变量 SMZDM_COOKIE 更新后重试。",
         }, ensure_ascii=False)
-    if not html:
+    if response.status_code != 200 or not html:
         return json.dumps({
             "query": query,
             "count": 0,
             "results": [],
-            "note": "未能打开什么值得买搜索结果页（超时或页面结构变化）。",
+            "note": f"搜索页返回异常（HTTP {response.status_code}）。",
         }, ensure_ascii=False)
 
     deals = _extract_deals(html, SMZDM_RESULT_COUNT, SMZDM_SUMMARY_LEN)

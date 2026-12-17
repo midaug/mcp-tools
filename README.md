@@ -81,11 +81,12 @@ docker compose up -d --build
 | `FETCH_BROWSER_FALLBACK` | `1` | 静态正文过短时是否用无头浏览器渲染兜底（`1` 开 / `0` 关）；会显著增加镜像体积 |
 | `FETCH_BROWSER_MIN_TEXT` | `200` | 静态正文少于该字符数才触发浏览器渲染，避免正常页面走慢路径 |
 | `FETCH_BROWSER_TIMEOUT` | `20` | 浏览器渲染超时秒数 |
-| `SMZDM_HOME` | `https://www.smzdm.com/jingxuan/` | `smzdm_deals` 的起始页；工具会打开它并在搜索框输入关键词触发搜索 |
+| `SMZDM_SEARCH_URL` | `https://search.smzdm.com/?s={query}&channel_id=haojia&v=b&mx_v=b` | `smzdm_deals` 的搜索页 URL 模板，`{query}` 替换为搜索词 |
+| `SMZDM_COOKIE` | （内置默认值） | 请求身份 Cookie。失效时从浏览器开发者工具复制最新 Cookie，用本变量覆盖 |
+| `SMZDM_UA` | （内置默认值） | 与 Cookie 匹配的 User-Agent |
+| `SMZDM_TIMEOUT` | `20` | 搜索请求超时秒数 |
 | `SMZDM_RESULT_COUNT` | `12` | `smzdm_deals` 返回条数上限，范围 1–30 |
 | `SMZDM_SUMMARY_LEN` | `160` | `smzdm_deals` 概览截断字符数，范围 40–1000 |
-| `SMZDM_INPUT_SELECTOR` | `.header-search__input` | 搜索框选择器，站点改版时可覆盖 |
-| `SMZDM_SUBMIT_SELECTOR` | `.header-search__btn` | 搜索按钮选择器，站点改版时可覆盖 |
 | `MCP_HOST` | `0.0.0.0` | 监听地址 |
 | `MCP_PORT` | `8000` | 监听端口 |
 | `MCP_TRANSPORT` | `http` | 传输方式：`http` / `stdio` / `sse` |
@@ -95,7 +96,7 @@ docker compose up -d --build
 
 `web_search` 同时从 SearXNG 与内置浏览器两路获取候选结果，两路并行互不阻塞；结果按链接去重、交错合并后返回，上限由 `SEARCH_RESULT_COUNT` 控制（默认 16）。实际条数取决于搜索源返回的不同链接数。浏览器一路会像真实用户一样打开搜索首页、在输入框填入关键词并提交搜索，以获得更准确的结果；仅当该方式无法取得结果时才退回直接访问搜索链接。每条结果的 `source` 字段标明其采用来源（如 `searxng:bing`、`browser:cn.bing.com`），响应中的 `sources` 字段汇总两路候选数与各自被采用的条数。当其中一路质量不佳或不可用时，另一路仍能返回有效结果。返回的仅是标题、链接和简短摘要，需要正文时请调用 `fetch_url`。
 
-`smzdm_deals` 复用同一个浏览器实例，模拟在好价站点的搜索框输入关键词触发搜索，解析结果卡片返回标题、链接、现价、原价、平台、发布时间、概览等字段。该站点对部分网络出口会要求人机验证，遇到时会返回明确提示（而非空结果），可稍后重试或改用网络环境更宽松的部署位置。
+`smzdm_deals` 携带浏览器请求身份访问好价站点的搜索页，解析结果卡片返回标题、链接、现价、原价、平台、发布时间、概览等字段。当请求身份过期时，工具会返回明确提示，按环境变量 `SMZDM_COOKIE` 更新后即可恢复。
 
 ## 安全说明
 
