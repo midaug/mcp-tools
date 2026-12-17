@@ -285,6 +285,14 @@ def _browser_worker(req_q):
         result_page = None  # 交互搜索提交后真正承载结果的 page（可能是新标签页）
         try:
             if browser is None:
+                # 重建前先停掉旧的 Playwright 实例，避免残留的 Sync API 上下文
+                # 让新实例报 "Sync API inside the asyncio loop"。
+                if pw is not None:
+                    try:
+                        pw.stop()
+                    except Exception:
+                        pass
+                    pw = None
                 pw = sync_playwright().start()
                 browser = pw.chromium.launch(
                     headless=True,
@@ -400,13 +408,7 @@ def _browser_worker(req_q):
                             break
                     except Exception:
                         pass
-            # 关闭本次上下文，避免异常路径泄漏
-            try:
-                if context is not None:
-                    context.close()
-            except Exception:
-                pass
-            # 浏览器可能已崩溃，下次重建
+            # 浏览器可能已崩溃，下次重建（沿用原有容错逻辑）
             if browser is not None:
                 try:
                     browser.close()
