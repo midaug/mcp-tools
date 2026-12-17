@@ -68,6 +68,8 @@ docker compose up -d --build
 | `SEARXNG_COUNT` | `8` | 每次搜索返回条数，范围 1–20 |
 | `SEARXNG_LANGUAGE` | `zh` | 搜索语言 |
 | `FETCH_MAX_LENGTH` | `4000` | `fetch_url` 正文截断字符数，范围 500–50000；当前 compose 配为 `6000` |
+| `FETCH_TIMEOUT` | `8` | `fetch_url` 单次请求超时秒数，慢站点可调大 |
+| `FETCH_ALLOW_INSECURE_SSL` | `1` | SSL 证书校验失败时是否降级为不校验证书重试（`1` 开 / `0` 关）；不少站点证书链不全，开启可正常抓取 |
 | `MCP_HOST` | `0.0.0.0` | 监听地址 |
 | `MCP_PORT` | `8000` | 监听端口 |
 | `MCP_TRANSPORT` | `http` | 传输方式：`http` / `stdio` / `sse` |
@@ -75,7 +77,17 @@ docker compose up -d --build
 
 ## 安全说明
 
-`fetch_url` 内置 SSRF 防护：仅允许公网 `http/https`，会拒绝私网/回环/链路本地/云元数据地址及带凭据的 URL，并对重定向逐跳校验。若服务部署在公网，建议设置 `MCP_AUTH_TOKEN`，或在网络层限制出站流量。
+`fetch_url` 内置 SSRF 防护：仅允许公网 `http/https`，会拒绝私网/回环/链路本地/云元数据地址及带凭据的 URL，并对重定向逐跳校验。若服务部署在公网，建议设置 `MCP_AUTH_TOKEN`，或在网络层限制出站流量。SSL 证书校验失败时会自动降级重试一次（可用 `FETCH_ALLOW_INSECURE_SSL=0` 关闭），该降级发生在 SSRF 校验之后，不会放宽地址限制。
+
+### fetch_url 抓取失败的常见原因
+
+工具会返回具体的失败原因，常见几类及应对：
+
+- **安全拦截**：网址解析到内网/本机地址（如域名失效指向 `127.0.0.1`）。这是出于安全的正确拦截，无法也不应绕过，请更换网址。
+- **SSL 证书错误**：目标站证书无效，工具已自动跳过校验重试；仍失败说明站点不可达。
+- **连接超时**：站点响应慢，可调大 `FETCH_TIMEOUT`。
+- **人机验证/反爬**：目标站（如部分招标、电商站）要求验证码，无法自动抓取。此时应改用 `web_search` 返回的摘要作答。
+- **无有效正文**：页面由 JS 动态渲染或需登录，同样建议用 `web_search` 摘要。
 
 ## 项目结构
 

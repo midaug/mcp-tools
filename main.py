@@ -80,15 +80,13 @@ def fetch_url(url: str) -> TextContent:
             return TextContent(type="text", text="参数错误: url 不能为空")
         if not target.lower().startswith(("http://", "https://")):
             return TextContent(type="text", text="参数错误: url 必须以 http:// 或 https:// 开头")
-        content = web_search_tools.fetch_web_content(target)
-        if not content:
-            return TextContent(
-                type="text",
-                text=f"抓取失败：地址不可访问、非公网地址或页面无有效文本: {target}",
-            )
+        result = web_search_tools.fetch_web_content(target)
+        if not result.text:
+            reason = web_search_tools.describe_fetch_error(result.error)
+            return TextContent(type="text", text=f"抓取失败：{reason} 网址: {target}")
         # 避免用 [url] 方括号：部分客户端（如 CherryStudio）以 Markdown 渲染
         # 工具返回，[...] 会被误当成链接/图片语法，导致正文被错误吞掉。
-        return TextContent(type="text", text=f"网页地址: {target}\n正文内容:\n{content}")
+        return TextContent(type="text", text=f"网页地址: {target}\n正文内容:\n{result.text}")
     except Exception as e:
         return TextContent(type="text", text=f"工具执行错误: {str(e)}")
 

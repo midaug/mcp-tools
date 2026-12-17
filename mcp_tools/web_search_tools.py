@@ -4,15 +4,72 @@ import re
 import logging
 import os
 import socket
+from collections import namedtuple
 from urllib.parse import urlparse
 
 import requests
+import urllib3
 from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
 
-# 抓取正文的超时（秒）
-FETCH_TIMEOUT = 5
+# 抓取正文的超时（秒），可通过环境变量覆盖
+try:
+    FETCH_TIMEOUT = int(os.getenv("FETCH_TIMEOUT", "8") or 8)
+except ValueError:
+    FETCH_TIMEOUT = 8
+# SSL 证书校验失败时是否降级为不校验证书重试（很多国内站点证书链不完整）
+FETCH_ALLOW_INSECURE_SSL = os.getenv("FETCH_ALLOW_INSECURE_SSL", "1").lower() not in ("0", "false", "no")
+# 降级重试时抑制 urllib3 的 InsecureRequestWarning 噪声
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+# 抓取结果：text 为正文（成功），error 为失败原因码（失败时 text 为空）
+FetchResult = namedtuple("FetchResult", ["text", "error"])
+ERR_UNSAFE = "unsafe"        # 域名解析到内网/回环，SSRF 拦截
+ERR_SSL = "ssl"              # SSL 证书错误且降级仍失败
+ERR_TIMEOUT = "timeout"      # 连接/读取超时
+ERR_CAPTCHA = "captcha"      # 目标站要求人机验证/反爬
+ERR_HTTP = "http"            # 目标站返回 4xx/5xx
+ERR_EMPTY = "empty"          # 页面无有效正文（多为 JS 渲染/需登录）
+ERR_NETWORK = "network"      # 其他网络错误
+
+# 人机验证 / 反爬特征：重定向 URL 含这些词，或极短正文含强验证词
+_CAPTCHA_URL_MARKERS = ("humanchallenge", "humancertification", "humancheck",
+                        "humancaptcha", "humanmachineverification", "machineverification",
+                        "verifycode", "captcha", "security-check", "/verify")
+_CAPTCHA_TEXT_MARKERS = ("人机验证", "请输入验证码", "访问验证", "安全验证", "滑动验证")
+
+
+def describe_fetch_error(error):
+    """把失败原因码转成对模型/用户有指导意义的中文提示。"""
+    detail = ""
+    code = error
+    if error.startswith(ERR_HTTP + "|"):
+        detail = error.split("|", 1)[1]
+        code = ERR_HTTP
+    messages = {
+        ERR_UNSAFE: "安全拦截：该网址指向内网或本机地址（如 127.0.0.1、169.254.x.x），"
+                    "可能是域名失效、DNS 被劫持或本就是内网地址。出于 SSRF 防护无法访问，请更换公网网址。",
+        ERR_SSL: "SSL 证书错误：目标网站证书无效，跳过校验重试后仍无法连接。",
+        ERR_TIMEOUT: "连接超时：目标网站响应过慢或不可达，可稍后重试。",
+        ERR_CAPTCHA: "目标网站要求人机验证/反爬，无法自动抓取正文。"
+                     "建议改用 web_search 的摘要，或直接访问该网址。",
+        ERR_HTTP: "目标网站返回错误状态码" + (f" {detail}" if detail else "") + "。",
+        ERR_EMPTY: "页面无有效正文（可能是 JS 动态渲染或需要登录），建议改用 web_search 摘要。",
+        ERR_NETWORK: "网络错误：无法连接目标网站。",
+    }
+    return messages.get(code, "抓取失败。")
+
+
+def _looks_like_captcha(url, text):
+    """判断是否命中人机验证/反爬页。"""
+    u = (url or "").lower()
+    if any(marker in u for marker in _CAPTCHA_URL_MARKERS):
+        return True
+    # 正文很短且含强验证关键词时才判定，避免误伤讨论"验证码"的正常文章
+    if len(text) < 500 and any(marker in text for marker in _CAPTCHA_TEXT_MARKERS):
+        return True
+    return False
 # 单次搜索返回的结果上限
 MAX_RESULTS = 20
 DEFAULT_COUNT = 8
@@ -67,43 +124,62 @@ def _is_safe_url(url):
 
 
 def fetch_web_content(url, timeout=FETCH_TIMEOUT):
-    """抓取单个网页的正文纯文本，长度由环境变量 FETCH_MAX_LENGTH 决定。
+    """抓取单个网页的正文，返回 FetchResult(text, error)。
 
-    未配置时默认 4000，夹到 500..50000。失败/超时/不安全返回空字符串，
-    原因写日志而非 stdout（避免污染 stdio 传输下的 MCP 协议）。
+    成功时 error 为空、text 为正文；失败时 text 为空、error 为原因码。
+    长度由环境变量 FETCH_MAX_LENGTH 决定（默认 4000，夹到 500..50000）。
     """
     limit = _env_limit("FETCH_MAX_LENGTH", DEFAULT_FETCH_LENGTH,
                        MIN_FETCH_LENGTH, MAX_FETCH_LENGTH)
 
     if not _is_safe_url(url):
         logger.warning("跳过不安全或非公网的 URL: %s", url)
-        return ""
+        return FetchResult("", ERR_UNSAFE)
+
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    }
+
+    def do_get(target, verify=True):
+        """发起一次 GET。证书失败时可降级为不校验（默认开启）。"""
+        try:
+            return requests.get(target, headers=headers, timeout=timeout,
+                                allow_redirects=False, verify=verify)
+        except requests.exceptions.SSLError:
+            if verify and FETCH_ALLOW_INSECURE_SSL:
+                logger.warning("SSL 证书校验失败，降级跳过校验重试: %s", target)
+                return requests.get(target, headers=headers, timeout=timeout,
+                                    allow_redirects=False, verify=False)
+            raise
 
     try:
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        }
-
         # 手动跟随重定向并逐跳校验，避免"公网 URL 跳转到内网"绕过 SSRF 防护
         current_url = url
         for _ in range(5):
-            response = requests.get(current_url, headers=headers, timeout=timeout,
-                                    allow_redirects=False)
+            response = do_get(current_url)
             if not response.is_redirect:
                 break
             location = response.headers.get("Location")
             if not location:
-                return ""
+                return FetchResult("", ERR_NETWORK)
             current_url = requests.compat.urljoin(current_url, location)
+            # 目标站把请求引向人机验证页时，明确告知而非空失败
+            if _looks_like_captcha(current_url, ""):
+                logger.warning("命中国家反爬人机验证跳转: %s", current_url)
+                return FetchResult("", ERR_CAPTCHA)
             if not _is_safe_url(current_url):
                 logger.warning("跳过不安全的重定向地址: %s", current_url)
-                return ""
+                return FetchResult("", ERR_UNSAFE)
         else:
             logger.warning("重定向次数过多: %s", url)
-            return ""
-        response.raise_for_status()
+            return FetchResult("", ERR_NETWORK)
+
+        try:
+            response.raise_for_status()
+        except requests.exceptions.HTTPError as e:
+            return FetchResult("", ERR_HTTP + f"|{e.response.status_code}")
 
         # 修正未声明或错误声明编码的网页，避免中文乱码
         if not response.encoding or response.encoding.lower() == "iso-8859-1":
@@ -128,20 +204,30 @@ def fetch_web_content(url, timeout=FETCH_TIMEOUT):
         text = re.sub(r"(?<![A-Z])\.(?=\s+[A-Z])", ".\n", text)
         text = '\n'.join(part.strip() for part in text.splitlines() if part.strip())
 
+        # 正文极短且含验证关键词（有些站不跳转，直接渲染验证页）
+        if _looks_like_captcha(current_url, text):
+            logger.warning("目标页疑似人机验证页: %s", current_url)
+            return FetchResult("", ERR_CAPTCHA)
+        if not text:
+            return FetchResult("", ERR_EMPTY)
+
         if len(text) > limit:
             text = text[:limit] + f"...[正文已截断至 {limit} 字符]"
 
-        return text
+        return FetchResult(text, "")
 
     except requests.exceptions.Timeout:
         logger.warning("抓取超时: %s", url)
-        return ""
+        return FetchResult("", ERR_TIMEOUT)
+    except requests.exceptions.SSLError:
+        logger.warning("SSL 证书错误且无法降级: %s", url)
+        return FetchResult("", ERR_SSL)
     except requests.exceptions.RequestException as e:
         logger.warning("请求错误 %s: %s", url, e)
-        return ""
+        return FetchResult("", ERR_NETWORK)
     except Exception as e:
         logger.warning("处理错误 %s: %s", url, e)
-        return ""
+        return FetchResult("", ERR_NETWORK)
 
 
 def search(query: str, count: int = 0) -> str:
