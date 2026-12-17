@@ -280,6 +280,8 @@ def _browser_worker(req_q):
             url, timeout, result_q = item
             wait_fast = False
         html = ""
+        context = None
+        page = None          # 起始页，异常时也能取到其内容用于判断是否验证页
         result_page = None  # 交互搜索提交后真正承载结果的 page（可能是新标签页）
         try:
             if browser is None:
@@ -386,6 +388,24 @@ def _browser_worker(req_q):
             context.close()
         except Exception as e:
             logger.warning("浏览器渲染失败 %s: %s", url, e)
+            # 交互中途失败（如首页被验证页替换导致找不到输入框）时，取回当前页面内容，
+            # 让上层能识别出"人机验证"并给出准确提示，而不是笼统的空结果。
+            if not html:
+                for pg in (result_page, page):
+                    if pg is None:
+                        continue
+                    try:
+                        html = pg.content() or ""
+                        if html:
+                            break
+                    except Exception:
+                        pass
+            # 关闭本次上下文，避免异常路径泄漏
+            try:
+                if context is not None:
+                    context.close()
+            except Exception:
+                pass
             # 浏览器可能已崩溃，下次重建
             if browser is not None:
                 try:
