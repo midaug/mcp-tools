@@ -1,41 +1,104 @@
-from fastmcp import FastMCP
 import os
-import json
-from fastmcp.prompts.prompt import TextContent
+
+from fastmcp import FastMCP
+from mcp.types import TextContent
 
 from mcp_tools import time_tools
 from mcp_tools import web_search_tools
 
-# 创建主MCP服务器实例
-mcp = FastMCP("MD的工具箱")
+
+def _build_auth():
+    """可选鉴权：设置 MCP_AUTH_TOKEN 后启用 Bearer Token 校验。"""
+    token = os.getenv("MCP_AUTH_TOKEN")
+    if not token:
+        return None
+    from fastmcp.server.auth import StaticTokenVerifier
+
+    return StaticTokenVerifier(tokens={token: {"client_id": "mcp-client"}})
+
+
+# 创建主 MCP 服务器实例
+mcp = FastMCP("MD的工具箱", auth=_build_auth())
+
 
 # === 注册时间工具 ===
 @mcp.tool()
-def get_current_time(unused_param=None) -> TextContent:
+def get_current_time() -> TextContent:
     """获取当前时间格式化后的的日期时间字符串，格式：yyyy年MM月dd日 HH点mm分ss秒 星期，农历"""
     try:
         info = time_tools.get_complete_calendar_info()
-        return TextContent(type="text", text=f"今天日期信息为: {str(info["complete_display"])}") 
+        return TextContent(type="text", text=f"今天日期信息为: {info['complete_display']}")
     except Exception as e:
-        return TextContent(type="text", text=f"工具执行错误: {str(e)}") 
+        return TextContent(type="text", text=f"工具执行错误: {str(e)}")
+
 
 @mcp.tool()
 def web_search(query: str) -> TextContent:
-    """使用网络搜索实时的最新的信息"""
+    """搜索互联网，获取实时/最新信息，返回候选网页的标题、链接和简短摘要。
+
+    工作流程：本工具只做"发现"——返回的是简短摘要，不足以回答细节问题。
+    请从结果中挑选最相关的链接，再调用 fetch_url(url) 读取完整正文后作答。
+    不要仅凭摘要下结论。
+
+    何时使用：查询新闻、价格、天气、赛事等时效信息；寻找某个主题的网页；
+    不确定事实时先搜索核实。
+
+    如何组织 query（很重要，直接影响结果质量）：
+    - 用简洁的关键词或短语，不要用完整句子或口语化提问。
+      好："2026 新能源汽车 销量 排名"；差："帮我查一下今年新能源汽车卖得怎么样"
+    - 多个关键词用空格分隔，越具体的限定词越靠前；先核心主体，后时间/地点/属性。
+    - 需要限定来源时加 site:域名，如 "site:gov.cn 人工智能 政策"。
+    - 专有名词、型号、人名给全名；必要时加英文别名以提高召回。
+    - 结果太宽泛就加限定词（年份、地区、品牌、版本号）收窄；
+      结果太少就删掉部分限定词或换同义词重试。
+    - 一次搜索通常不够，可围绕同一问题用不同措辞多搜几次再综合。
+
+    参数:
+        query: 搜索关键词，按上述方法组织。
+    """
     try:
         info = web_search_tools.search(query)
-        return TextContent(type="text", text=info) 
+        return TextContent(type="text", text=info)
     except Exception as e:
-        return TextContent(type="text", text=f"工具执行错误: {str(e)}") 
+        return TextContent(type="text", text=f"工具执行错误: {str(e)}")
+
+
+@mcp.tool()
+def fetch_url(url: str) -> TextContent:
+    """读取单个网页的正文，用于深入了解某个具体页面。
+
+    web_search 返回摘要后，用本工具抓取选定链接的正文再作答。也可直接读取
+    用户给出的链接。仅支持公网 http/https 地址，出于安全会拒绝内网、本机、
+    云元数据地址及 file:// 等协议。正文过长会被截断（长度由服务端配置）。
+
+    参数:
+        url: 要读取的完整网页地址，须以 http:// 或 https:// 开头。
+    """
+    try:
+        target = (url or "").strip()
+        if not target:
+            return TextContent(type="text", text="参数错误: url 不能为空")
+        if not target.lower().startswith(("http://", "https://")):
+            return TextContent(type="text", text="参数错误: url 必须以 http:// 或 https:// 开头")
+        content = web_search_tools.fetch_web_content(target)
+        if not content:
+            return TextContent(
+                type="text",
+                text=f"抓取失败：地址不可访问、非公网地址或页面无有效文本: {target}",
+            )
+        return TextContent(type="text", text=f"网页 [{target}] 的正文内容:\n{content}")
+    except Exception as e:
+        return TextContent(type="text", text=f"工具执行错误: {str(e)}")
+
 
 if __name__ == "__main__":
-    # 启动服务器（支持多种传输方式）
+    # 监听地址/端口可通过环境变量覆盖，默认 0.0.0.0:8000（容器部署需要）
+    host = os.getenv("MCP_HOST", "0.0.0.0")
+    port = int(os.getenv("MCP_PORT", "8000"))
 
-    # 方式1: STDIO（适合Claude Desktop等客户端）
-    # mcp.run(transport="stdio")
-
-    # 方式2: HTTP（适合Web客户端）
-    mcp.run(transport="http", host="0.0.0.0", port=8000)
-
-    # 方式3: SSE（Server-Sent Events）
-    # mcp.run(transport="sse", host="0.0.0.0", port=8000)
+    # 传输方式可通过 MCP_TRANSPORT 切换：stdio / http / sse
+    transport = os.getenv("MCP_TRANSPORT", "http")
+    if transport == "http" or transport == "sse":
+        mcp.run(transport=transport, host=host, port=port)
+    else:
+        mcp.run(transport=transport)

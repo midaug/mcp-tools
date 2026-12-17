@@ -1,1 +1,91 @@
-midaug 的mcp工具箱
+# midaug 的 MCP 工具箱
+
+基于 [FastMCP](https://github.com/jlowin/fastmcp) 的 MCP 服务，为大模型提供联网搜索、网页正文读取和日历/农历查询能力。默认以 HTTP 方式运行，也可切换为 stdio 或 SSE。
+
+## 提供的工具
+
+| 工具 | 参数 | 说明 |
+|------|------|------|
+| `web_search` | `query` | 联网搜索，返回候选网页的标题、链接和简短摘要。只做"发现"，不抓正文 |
+| `fetch_url` | `url` | 读取指定网页的正文。`web_search` 找到链接后，用它读全文再作答 |
+| `get_current_time` | 无 | 返回当前公历、农历、星期、干支生肖等完整日期信息 |
+
+### 推荐调用工作流
+
+`web_search` 与 `fetch_url` 是配套设计的两段式能力，目的是减少上下文消耗：
+
+1. 用 `web_search(query)` 搜索，得到一组轻量摘要；
+2. 从结果中挑出最相关的链接；
+3. 用 `fetch_url(url)` 读取该网页正文；
+4. 基于正文作答，而不是仅凭摘要下结论。
+
+`web_search` 的工具描述里内置了关键词组织指南（短语优于整句、`site:` 限定来源、宽窄调整等），会随工具 schema 一起发给模型。
+
+## 环境要求
+
+- Python >= 3.13
+- 一个可用的 [SearXNG](https://github.com/searxng/searxng) 实例（需开启 JSON 输出格式）
+
+## 本地运行
+
+```bash
+# 安装依赖（推荐 uv）
+uv sync
+
+# 配置 SearXNG 地址
+export SEARXNG_HOST=http://localhost:8080
+
+# 启动服务（默认 http://0.0.0.0:8000/mcp）
+python main.py
+```
+
+其他启动方式：
+
+```bash
+MCP_TRANSPORT=stdio python main.py   # 供 Claude Desktop 等本地客户端使用
+MCP_TRANSPORT=sse python main.py     # Server-Sent Events
+```
+
+## Docker 部署
+
+仓库提供普通版 `Dockerfile` 和多阶段构建版 `Dockerfile.optimized`，`docker-compose.yaml` 默认使用优化版：
+
+```bash
+# 按需修改 docker-compose.yaml 中的环境变量后
+docker compose up -d --build
+```
+
+服务监听 `8000` 端口，MCP 端点为 `http://<host>:8000/mcp`。
+
+## 环境变量
+
+所有行为均通过环境变量配置，不向模型暴露额外工具参数。
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `SEARXNG_HOST` | `http://localhost:8080` | SearXNG 服务地址（需支持 `?format=json`） |
+| `SEARXNG_SNIPPET_LEN` | `300` | 搜索摘要截断字符数，范围 50–2000；当前 compose 配为 `500` |
+| `SEARXNG_COUNT` | `8` | 每次搜索返回条数，范围 1–20 |
+| `SEARXNG_LANGUAGE` | `zh` | 搜索语言 |
+| `FETCH_MAX_LENGTH` | `4000` | `fetch_url` 正文截断字符数，范围 500–50000；当前 compose 配为 `6000` |
+| `MCP_HOST` | `0.0.0.0` | 监听地址 |
+| `MCP_PORT` | `8000` | 监听端口 |
+| `MCP_TRANSPORT` | `http` | 传输方式：`http` / `stdio` / `sse` |
+| `MCP_AUTH_TOKEN` | 空 | 设置后启用 Bearer Token 鉴权，客户端需带 `Authorization: Bearer <token>`；不设置则不鉴权 |
+
+## 安全说明
+
+`fetch_url` 内置 SSRF 防护：仅允许公网 `http/https`，会拒绝私网/回环/链路本地/云元数据地址及带凭据的 URL，并对重定向逐跳校验。若服务部署在公网，建议设置 `MCP_AUTH_TOKEN`，或在网络层限制出站流量。
+
+## 项目结构
+
+```
+main.py                       # MCP 服务入口与工具注册
+mcp_tools/
+  ├── time_tools.py           # 日历/农历/日期计算
+  └── web_search_tools.py     # SearXNG 搜索与网页正文抓取
+requirements.txt              # 运行依赖
+pyproject.toml / uv.lock      # 项目元数据与锁定依赖
+Dockerfile / Dockerfile.optimized
+docker-compose.yaml
+```

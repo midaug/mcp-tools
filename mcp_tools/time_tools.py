@@ -150,8 +150,8 @@ def get_time_until_target(target_date: str) -> Dict[str, Any]:
         else:
             target = datetime.strptime(target_date, "%Y-%m-%d")
         
-        now = datetime.now()
-        # 确保目标日期的时间部分与当前时间一致，以便准确计算天数差
+        # 对齐到秒级精度，避免微秒差导致"今天"被误算为 -1 天
+        now = datetime.now().replace(microsecond=0)
         target = target.replace(hour=now.hour, minute=now.minute, second=now.second)
         delta = target - now
         days = delta.days

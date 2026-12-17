@@ -9,6 +9,10 @@ services:
     environment:
       # 使用你现有的 SearXNG 服务地址
       - SEARXNG_HOST=http://10.0.0.108:17890
+      # 搜索摘要截断长度（字符），范围 50-2000
+      - SEARXNG_SNIPPET_LEN=500
+      # fetch_url 正文截断长度（字符），范围 500-50000
+      - FETCH_MAX_LENGTH=6000
     network_mode: bridge
     mem_limit: 512m
     restart: always

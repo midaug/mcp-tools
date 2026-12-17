@@ -8,3 +8,20 @@ wheels/
 
 # Virtual environments
 .venv
+
+# WorkBuddy 工作区数据（非项目源码）
+.workbuddy/
+
+# 环境变量与本地配置
+.env
+.env.*
+*.local
+
+# IDE / 编辑器
+.vscode/
+.idea/
+*.swp
+
+# macOS / Windows 系统文件
+.DS_Store
+Thumbs.db
