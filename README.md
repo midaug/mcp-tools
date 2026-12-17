@@ -72,7 +72,7 @@ docker compose up -d --build
 | `SEARCH_BROWSER_FALLBACK` | `1` | 浏览器搜索通道：与 SearXNG 并行检索公开搜索页（`1` 开 / `0` 关，关闭则仅用 SearXNG 单路） |
 | `SEARCH_RESULT_COUNT` | `16` | 并行搜索合并去重后返回的结果条数上限，范围 1–40；实际条数取决于搜索源返回的不同结果数（当前数据源约 10 条） |
 | `SEARCH_SX_TIMEOUT` | `3` | 并行搜索时等待 SearXNG 路的最长秒数，超时则放弃该路、只用浏览器路结果，避免被慢路拖累 |
-| `SEARCH_FALLBACK_URL` | `https://cn.bing.com/search?q={query}` | 浏览器检索的搜索页模板，`{query}` 会被替换为搜索词；需指向公网可访问地址。注意不要附加 `mkt`/`setlang` 参数，否则会被切到国际版索引 |
+| `SEARCH_FALLBACK_URL` | `https://cn.bing.com/search?q={query}` | 浏览器检索入口，用于推导搜索首页地址（其域名即搜索首页）及作为兜底链接模板；需指向公网可访问地址。浏览器会打开其首页、在搜索框输入关键词再提交搜索 |
 | `FETCH_MAX_LENGTH` | `4000` | `fetch_url` 正文截断字符数，范围 500–50000；当前 compose 配为 `6000` |
 | `FETCH_TIMEOUT` | `8` | `fetch_url` 单次请求超时秒数，慢站点可调大 |
 | `FETCH_ALLOW_INSECURE_SSL` | `1` | SSL 证书校验失败时是否降级为不校验证书重试（`1` 开 / `0` 关）；不少站点证书链不全，开启可正常抓取 |
@@ -87,7 +87,7 @@ docker compose up -d --build
 
 ### 搜索策略
 
-`web_search` 同时从 SearXNG 与内置浏览器检索的公开搜索页两路获取候选结果，两路并行互不阻塞；结果按链接去重、交错合并后返回，上限由 `SEARCH_RESULT_COUNT` 控制（默认 16）。实际条数取决于搜索源返回的不同链接数。每条结果的 `source` 字段标明其采用来源（如 `searxng:bing`、`browser:cn.bing.com`），响应中的 `sources` 字段汇总两路候选数与各自被采用的条数。当其中一路质量不佳或不可用时，另一路仍能返回有效结果。返回的仅是标题、链接和简短摘要，需要正文时请调用 `fetch_url`。
+`web_search` 同时从 SearXNG 与内置浏览器两路获取候选结果，两路并行互不阻塞；结果按链接去重、交错合并后返回，上限由 `SEARCH_RESULT_COUNT` 控制（默认 16）。实际条数取决于搜索源返回的不同链接数。浏览器一路会像真实用户一样打开搜索首页、在输入框填入关键词并提交搜索，以获得更准确的结果；仅当该方式无法取得结果时才退回直接访问搜索链接。每条结果的 `source` 字段标明其采用来源（如 `searxng:bing`、`browser:cn.bing.com`），响应中的 `sources` 字段汇总两路候选数与各自被采用的条数。当其中一路质量不佳或不可用时，另一路仍能返回有效结果。返回的仅是标题、链接和简短摘要，需要正文时请调用 `fetch_url`。
 
 ## 安全说明
 

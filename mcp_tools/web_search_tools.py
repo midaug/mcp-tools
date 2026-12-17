@@ -265,7 +265,12 @@ def _browser_worker(req_q):
         item = req_q.get()
         if item is None:  # 停止信号
             break
-        if len(item) == 4:
+        # 兼容旧的三元组 (url, timeout, result_q)；四元组末位为 wait_fast；
+        # 五元组末位为 search_query（非空表示走"首页输入框交互搜索"，而非直接拼 URL）。
+        search_query = None
+        if len(item) == 5:
+            url, timeout, result_q, wait_fast, search_query = item
+        elif len(item) == 4:
             url, timeout, result_q, wait_fast = item
         else:
             url, timeout, result_q = item
@@ -290,18 +295,41 @@ def _browser_worker(req_q):
                 else route.abort()
             ))
             page = context.new_page()
-            page.goto(url, timeout=timeout * 1000, wait_until="domcontentloaded")
-            if wait_fast:
-                # 搜索结果页多为服务端渲染，短暂等待让列表填充即可，省去 networkidle 长等待
+            if search_query:
+                # 模拟真实用户：打开搜索首页 -> 在输入框填入关键词 -> 回车触发搜索。
+                # 实测这比直接拼 /search?q= 链接稳定得多：直接拼链接时 bing 会对中文长尾
+                # 做查询改写（丢弃长尾、只留高频短词），而交互路径会带上 form/pq 等一整套
+                # 参数，bing 识别为真实搜索，返回与浏览器一致的正确结果。
+                page.goto(url, timeout=timeout * 1000, wait_until="domcontentloaded")
+                box = page.locator("#sb_form_q")
+                if box.count() == 0:
+                    # 首页结构变化时退回到 OR 选择器，仍找不到则抛错由外层兜底
+                    box = page.locator("input[name=q]")
+                box.fill(search_query)
+                # 搜索首页的提交按钮 id 为 sb_form_go，但部分版本是隐藏/不可点的，
+                # 故优先尝试点击，失败则用回车提交（等价触发表单搜索）。
+                try:
+                    page.locator("#sb_form_go").click(timeout=3000)
+                except Exception:
+                    box.press("Enter")
+                page.wait_for_load_state("domcontentloaded", timeout=timeout * 1000)
                 try:
                     page.wait_for_timeout(1000)
                 except Exception:
                     pass
             else:
-                try:
-                    page.wait_for_load_state("networkidle", timeout=min(timeout * 1000, 8000))
-                except Exception:
-                    pass
+                page.goto(url, timeout=timeout * 1000, wait_until="domcontentloaded")
+                if wait_fast:
+                    # 搜索结果页多为服务端渲染，短暂等待让列表填充即可，省去 networkidle 长等待
+                    try:
+                        page.wait_for_timeout(1000)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        page.wait_for_load_state("networkidle", timeout=min(timeout * 1000, 8000))
+                    except Exception:
+                        pass
             html = page.content()
             context.close()
         except Exception as e:
@@ -355,6 +383,44 @@ def _render_with_browser(url, timeout=BROWSER_TIMEOUT, wait_fast=False):
         return result_q.get(timeout=timeout + 10) or ""
     except queue.Empty:
         logger.warning("浏览器渲染超时: %s", url)
+        return ""
+
+
+def _search_home_with_browser(query, timeout=BROWSER_TIMEOUT):
+    """交互式搜索：打开搜索首页，在输入框填入 query 并触发搜索，返回结果页 HTML。
+
+    与 _render_with_browser 的区别是走"真实用户交互"路径（见 _browser_worker 内注释），
+    可避免 bing 对直接拼链接的中文长尾查询做错误的查询改写。首页 URL 从
+    SEARCH_FALLBACK_URL 的 origin 推导，保证与浏览器检索入口同源、且经过安全校验。
+    """
+    global _browser_thread, _browser_req_queue
+    if not HAS_PLAYWRIGHT:
+        return ""
+    try:
+        parsed = urlparse(SEARCH_FALLBACK_URL)
+        home_url = f"{parsed.scheme}://{parsed.netloc}/"
+    except Exception:
+        home_url = "https://cn.bing.com/"
+    if not _is_safe_url(home_url):
+        logger.warning("搜索首页 URL 未通过安全校验: %s", home_url)
+        return ""
+
+    with _browser_lock:
+        if _browser_thread is None:
+            _browser_req_queue = queue.Queue()
+            _browser_thread = threading.Thread(
+                target=_browser_worker, args=(_browser_req_queue,), daemon=True,
+                name="playwright-renderer",
+            )
+            _browser_thread.start()
+
+    result_q = queue.Queue(maxsize=1)
+    # 五元组末位为 search_query，标记 worker 走交互搜索分支
+    _browser_req_queue.put((home_url, timeout, result_q, True, query))
+    try:
+        return result_q.get(timeout=timeout + 10) or ""
+    except queue.Empty:
+        logger.warning("交互式搜索超时: %s", query)
         return ""
 
 
@@ -523,12 +589,20 @@ def _search_via_browser(query, count, limit):
     if not HAS_PLAYWRIGHT:
         return []
     label = _search_source_label()
-    parsed = []
-    # 直接用纯 q 访问（不附加 first/mkt/setlang 等参数）：
-    # 实测这些参数会把 cn.bing.com 切到"国际版"索引，导致中文查询结果为空或泛化。
-    # bing 结果页每页约 10 条，翻页参数也无效，故只取首页。快速渲染约 1 秒完成。
+    # 主路径：模拟真实用户打开搜索首页 -> 输入框填词 -> 触发搜索。
+    # 实测中文长尾查询走直接拼 URL 会被 bing 错误改写（只留"松江"这类高频短词），
+    # 而交互路径带全 form/pq 参数，结果与浏览器一致。
+    html = _search_home_with_browser(query, timeout=BROWSER_TIMEOUT)
+    if html:
+        try:
+            parsed = _parse_bing_html(html, limit, label)
+            if parsed:
+                return parsed[:count]
+            logger.warning("交互搜索未解析出结果，尝试直接拼链接兜底: %s", query)
+        except Exception as e:
+            logger.warning("交互搜索解析失败: %s", e)
+    # 兜底路径：交互方式失败时退回直接拼 URL（部分环境首页输入框结构可能变化）
     target = SEARCH_FALLBACK_URL.replace("{query}", quote(query))
-    # 导航前校验，防止配置被改成内网地址时触发 SSRF
     if not _is_safe_url(target):
         logger.warning("浏览器搜索 URL 未通过安全校验: %s", target)
         return []
@@ -636,7 +710,14 @@ def search(query: str, count: int = 0) -> str:
                     logger.warning("SearXNG 路超时(>%ss)，本轮仅用浏览器路结果", SEARCH_SX_TIMEOUT)
                     sx_future.cancel()
                     sx_results = []
-                br_results = br_future.result()
+                # 浏览器交互搜索比直接拼 URL 多一次首页导航，给足超时但仍有上限，
+                # 避免极端卡顿拖垮整个请求。
+                try:
+                    br_results = br_future.result(timeout=BROWSER_TIMEOUT + 15)
+                except FutureTimeout:
+                    logger.warning("浏览器路超时，本轮仅用 SearXNG 结果")
+                    br_future.cancel()
+                    br_results = []
         else:
             sx_results = run_searxng()
 
