@@ -565,6 +565,80 @@ def _search_via_searxng(query, count, limit, language, timeout=30):
     return parsed
 
 
+# 容易触发"首字词百科"泛化的抽象诉求词：搜索引擎（尤其中文）常忽略它们，
+# 只按第一个词返回百科/官网泛页。检测到泛化时可据此改写查询。
+_GENERIC_HINT_WORDS = (
+    "施工进展", "建设进展", "最新进展", "进展情况", "进展", "进度", "怎么样",
+    "如何了", "什么情况", "最新消息", "最新情况", "现状", "好不好",
+)
+
+# 泛化结果特征：这些站点/标题词占多数，说明结果只匹配了查询的首个泛词。
+_GENERIC_MARKERS = ("百科", "人民政府", "区政府", "市政府", "汉典", "百科全书")
+
+
+def _normalize_query(query: str) -> str:
+    """归一化查询词用于覆盖率比较：去空格、转小写。"""
+    return re.sub(r"\s+", "", query).lower()
+
+
+def _looks_generic(results, query: str) -> bool:
+    """检测是否为"只命中首个词"的泛化结果。
+
+    判定：多数结果的标题不含查询的核心实体组合，且大量命中百科/政府站。
+    只对多词中文查询生效（单关键词搜索本来就宽泛，不误判）。
+    """
+    if not results:
+        return False
+    terms = [t for t in re.split(r"\s+", query.strip()) if t]
+    if len(terms) < 2:
+        return False
+    marker_hits = sum(
+        1 for r in results
+        if any(m in (r.get("title") or "") for m in _GENERIC_MARKERS)
+    )
+    # 标题里能覆盖到查询后半段实体词的结果数
+    tail = _normalize_query("".join(terms[1:]))
+    def covers_tail(r):
+        title = _normalize_query(r.get("title") or "")
+        snippet = _normalize_query(r.get("snippet") or "")
+        # 只要命中尾部任一词（长度>=2）即算覆盖
+        return any(len(t) >= 2 and t in title for t in terms[1:])
+    tail_hits = sum(1 for r in results if covers_tail(r))
+    # 泛化信号：百科/政府站过半，或几乎没有结果覆盖查询的后续实体词
+    return marker_hits >= max(2, len(results) // 2) or tail_hits == 0
+
+
+def _rewrite_query(query: str) -> str:
+    """把含抽象诉求词的查询改写为更可能精确命中的实体名词组合。
+
+    仅做保守改写：剥离诉求词，保留实体；若剥离后过短则回退原查询。
+    """
+    terms = [t for t in re.split(r"\s+", query.strip()) if t]
+    kept = []
+    for t in terms:
+        if any(w == t or (len(w) >= 2 and w in t) for w in _GENERIC_HINT_WORDS):
+            continue
+        # 纯年份单独词也剥离（年份常触发日历/泛页）
+        if re.fullmatch(r"20\d{2}年?", t):
+            continue
+        kept.append(t)
+    rewritten = " ".join(kept).strip()
+    # 改写后必须仍是多词且有意义，否则不改写
+    if len(kept) < 2 or len(rewritten) < 4:
+        return query
+    return rewritten
+
+
+def _generic_warning(query: str) -> str:
+    """生成针对泛化结果的、可执行的换词提示。"""
+    rewritten = _rewrite_query(query)
+    parts = ["注意：本次结果疑似只匹配了查询的部分词语（多为百科/官网泛页），可能未命中真实意图。"]
+    if rewritten != query:
+        parts.append(f"可尝试改用更完整的实体名词组合重试，例如：{rewritten}")
+    parts.append("中文查询请用地点的完整名称 + 具体名词组合（如项目名/机构全名），避免抽象诉求词 + 年份。")
+    return " ".join(parts)
+
+
 def _merge_results(*batches):
     """合并多路结果：按 URL 去重，交错取用（各路均衡），保证来源多样性。"""
     seen = set()
@@ -598,45 +672,68 @@ def search(query: str, count: int = 0) -> str:
     # 两路结果常同源（都来自 bing 系），去重会缩水，故每路多取候选留余量
     candidate = max(SEARCH_RESULT_COUNT * 2, 20)
 
-    def run_searxng():
+    def run_browser(q):
         try:
-            return _search_via_searxng(query, candidate, limit, language,
+            return _search_via_browser(q, candidate, limit)
+        except Exception as e:
+            logger.warning("浏览器搜索失败: %s", e)
+            return []
+
+    def run_searxng_q(q):
+        try:
+            return _search_via_searxng(q, candidate, limit, language,
                                        timeout=SEARCH_SX_TIMEOUT)
         except Exception as e:
             logger.warning("SearXNG 搜索失败: %s", e)
             return []
 
-    def run_browser():
-        try:
-            return _search_via_browser(query, candidate, limit)
-        except Exception as e:
-            logger.warning("浏览器搜索失败: %s", e)
-            return []
+    def fetch_both(q, fast_only=False):
+        """并行跑两路，返回 (merged, sx_count, br_count)。
 
-    try:
-        sx_results = []
-        br_results = []
-        # 两路并行：浏览器路走专用 Playwright 后台线程，SearXNG 路为独立 HTTP 请求，
-        # 二者互不阻塞；浏览器通道关闭时仅跑 SearXNG 单路。
-        if SEARCH_BROWSER_FALLBACK and HAS_PLAYWRIGHT:
+        fast_only=True 时只跑较快的浏览器路，用于泛化后的改写重试，避免
+        慢速 SearXNG 再拖一次超时。
+        """
+        sx, br = [], []
+        if fast_only:
+            br = run_browser(q)
+        elif SEARCH_BROWSER_FALLBACK and HAS_PLAYWRIGHT:
             from concurrent.futures import TimeoutError as FutureTimeout
             with ThreadPoolExecutor(max_workers=2) as pool:
-                sx_future = pool.submit(run_searxng)
-                br_future = pool.submit(run_browser)
-                # 两路并行，但 SearXNG 上游慢时不等它拖累整体：超时即放弃该路，
-                # 用已返回的浏览器路结果作答（browser 路通常 1-3 秒）。
+                sx_future = pool.submit(run_searxng_q, q)
+                br_future = pool.submit(run_browser, q)
                 try:
-                    sx_results = sx_future.result(timeout=SEARCH_SX_TIMEOUT)
+                    sx = sx_future.result(timeout=SEARCH_SX_TIMEOUT)
                 except FutureTimeout:
                     logger.warning("SearXNG 路超时(>%ss)，本轮仅用浏览器路结果", SEARCH_SX_TIMEOUT)
                     sx_future.cancel()
-                    sx_results = []
-                br_results = br_future.result()
+                    sx = []
+                br = br_future.result()
         else:
-            sx_results = run_searxng()
+            sx = run_searxng_q(q)
+        return _merge_results(br, sx), len(sx), len(br)
 
-        merged = _merge_results(br_results, sx_results)
+    try:
+        merged, sx_count, br_count = fetch_both(query)
         results = merged[:SEARCH_RESULT_COUNT]
+
+        # 泛化检测 + 保守改写重试：中文多词查询若只命中首词（百科/官网泛页），
+        # 用剥离抽象诉求词后的实体组合再搜一次，若覆盖更好则采用改写结果。
+        generic_warn = ""
+        if _looks_generic(results, query):
+            rewritten = _rewrite_query(query)
+            if rewritten != query:
+                logger.info("检测到泛化结果，尝试改写重试(仅浏览器路): %s -> %s", query, rewritten)
+                merged2, sx2, br2 = fetch_both(rewritten, fast_only=True)
+                results2 = merged2[:SEARCH_RESULT_COUNT]
+                # 改写后泛化程度更低（覆盖尾部实体）才采用
+                if results2 and not _looks_generic(results2, rewritten):
+                    results = results2
+                    sx_count, br_count = sx2, br2
+                else:
+                    generic_warn = _generic_warning(query)
+            else:
+                generic_warn = _generic_warning(query)
+
         for idx, item in enumerate(results, 1):
             item["index"] = idx
 
@@ -656,18 +753,22 @@ def search(query: str, count: int = 0) -> str:
             s = item.get("source", "unknown")
             adopted[s] = adopted.get(s, 0) + 1
 
+        hint = "以上仅为搜索摘要。每条结果的 source 字段标明其采用来源；" \
+               "若需某网页的完整正文，请调用 fetch_url 并传入对应的 url 进行深入阅读。"
+        if generic_warn:
+            hint = generic_warn + " " + hint
+
         return json.dumps({
             "query": query,
             "count": len(results),
             "source": "merged",
             "sources": {
-                "searxng_candidates": len(sx_results),
-                "browser_candidates": len(br_results),
+                "searxng_candidates": sx_count,
+                "browser_candidates": br_count,
                 "adopted": adopted,
             },
             "snippet_limit": limit,
-            "hint": "以上仅为搜索摘要。每条结果的 source 字段标明其采用来源；"
-                    "若需某网页的完整正文，请调用 fetch_url 并传入对应的 url 进行深入阅读。",
+            "hint": hint,
             "results": results,
         }, ensure_ascii=False)
 
