@@ -663,6 +663,22 @@ def _search_source_label():
     return f"browser:{host}"
 
 
+def _node_text(node):
+    """提取节点文本，但不因高亮标签在词中间插入空格。
+
+    bing 会把命中关键词包在 <strong> 里，例如
+    ``2026一文看懂产业链：<strong>存储</strong>芯片本轮<strong>涨价</strong>``。
+    BeautifulSoup 的 get_text(" ", ...) 会在每个文本节点之间插入空格，
+    导致标题变成“存储 芯片本轮 涨价”，看起来像乱码。这里用空分隔符拼接，
+    只把真实存在的连续空白折叠成一个空格，并去掉零宽字符。
+    """
+    if node is None:
+        return ""
+    text = node.get_text(separator="", strip=False)
+    text = text.replace("\u200b", "").replace("\u2060", "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _parse_bing_html(html, limit, source):
     """解析 bing 结果页 HTML，返回 [{title,url,snippet,source}, ...]（不含 index）。"""
     soup = BeautifulSoup(html, 'html.parser')
@@ -672,12 +688,12 @@ def _parse_bing_html(html, limit, source):
         a = h2.select_one("a") if h2 else li.select_one("h2 a")
         if not a:
             continue
-        title = a.get_text(" ", strip=True)
+        title = _node_text(a)
         url = _clean_bing_url((a.get("href") or "").strip())
         if not title or not url or not _is_safe_url(url):
             continue
         cap = li.select_one(".b_caption p") or li.select_one("p")
-        snippet = cap.get_text(" ", strip=True) if cap else ""
+        snippet = _node_text(cap)
         if len(snippet) > limit:
             snippet = snippet[:limit] + "..."
         parsed.append({"title": title, "url": url, "snippet": snippet, "source": source})
