@@ -7,15 +7,19 @@ services:
     ports:
       - "8000:8000"
     environment:
-      # 使用你现有的 SearXNG 服务地址
+      # SearXNG 服务地址（仅作兜底：浏览器两路结果不足时才调用）
       - SEARXNG_HOST=http://10.0.0.108:17890
       # 搜索摘要截断长度（字符），范围 50-2000
       - SEARXNG_SNIPPET_LEN=500
-      # 浏览器搜索通道：与 SearXNG 并行检索公开搜索页（1 开 / 0 关，关则仅用 SearXNG）
+      # 浏览器搜索通道：主搜索源（1 开 / 0 关，关则仅用 SearXNG）
       - SEARCH_BROWSER_FALLBACK=1
+      # 浏览器并行搜索引擎（逗号分隔）：so=360搜索，toutiao=头条搜索
+      - SEARCH_ENGINES=so,toutiao
+      # 兜底阈值：浏览器合并结果少于该条数时才调用 SearXNG 补位
+      - SEARCH_FALLBACK_MIN=3
       # 浏览器检索入口：360搜索（对中文长尾召回优于 bing，避免实体词泛化）
       - SEARCH_FALLBACK_URL=https://www.so.com/s?q={query}
-      # 等待 SearXNG 路的最长秒数，超时只用浏览器路结果
+      # SearXNG 兜底请求的最长等待秒数
       - SEARCH_SX_TIMEOUT=3
       # 并行搜索合并去重后返回的结果条数
       - SEARCH_RESULT_COUNT=16

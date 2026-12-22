@@ -7,7 +7,7 @@ import socket
 import threading
 import queue
 from collections import namedtuple
-from urllib.parse import urlparse, quote
+from urllib.parse import urlparse, quote, unquote
 
 import requests
 import urllib3
@@ -48,6 +48,18 @@ SEARCH_BROWSER_FALLBACK = os.getenv("SEARCH_BROWSER_FALLBACK", "1").lower() not 
 # 需要切回 bing 时可覆盖此变量为 https://cn.bing.com/search?q={query}（worker 会自动
 # 识别 bing 首页结构并适配）。
 SEARCH_FALLBACK_URL = os.getenv("SEARCH_FALLBACK_URL", "https://www.so.com/s?q={query}")
+# 浏览器通道启用的搜索引擎（逗号分隔，默认 so + toutiao 两路并行）。
+# 每个引擎有独立的交互入口与解析器，两路同时检索、合并去重。
+# 可选值：so（360 搜索）、toutiao（头条搜索）、bing（兼容旧入口）。
+# 例：SEARCH_ENGINES=so 则只用 360；SEARCH_ENGINES=toutiao,so 调整合并顺序。
+SEARCH_ENGINES = [e.strip().lower() for e in
+                  os.getenv("SEARCH_ENGINES", "so,toutiao").split(",") if e.strip()]
+if not SEARCH_ENGINES:
+    SEARCH_ENGINES = ["so", "toutiao"]
+# 兜底阈值：浏览器通道合并去重后结果少于该条数时，才调用 SearXNG 补位。
+# 默认 3——两路都正常时（每条 10+ 结果）不会触发兜底，SearXNG 仅在浏览器源
+# 被验证页拦截/无结果时才启用，避免其低质结果污染主线。
+SEARCH_FALLBACK_MIN = int(os.getenv("SEARCH_FALLBACK_MIN", "3") or 3)
 # SearXNG 启用的引擎（逗号分隔）。默认 bing + 360search 双源互补：
 # bing 对强实体词（如"龙湖"/"存储芯片"）会锁定百科/官网实体、忽略长尾意图，
 # 360 搜索对这类中文长尾召回更好，两路互补再由相关性排序把命中意图的结果顶前。
@@ -261,6 +273,26 @@ def _smart_extract(html, url=""):
     return refined
 
 
+def _engine_start_url(engine, query):
+    """返回该引擎的交互起始页 URL。
+
+    360 打开首页再填词（避免直拼 URL 被改写）；头条直接打开搜索结果页框架
+    （首页 so.toutiao.com 会跳到 www.toutiao.com 主站，其搜索框是 SPA 内部逻辑，
+    回车不跳转），再在结果页输入框填词、form.submit() 触发。bing 兼容旧入口。
+    """
+    if engine == "toutiao":
+        return "https://so.toutiao.com/search?keyword="
+    if engine == "bing":
+        return "https://cn.bing.com/"
+    return "https://www.so.com/"
+
+
+def _engine_source_label(engine):
+    """来源标签，如 browser:so.com / browser:so.toutiao.com。"""
+    hosts = {"so": "www.so.com", "toutiao": "so.toutiao.com", "bing": "cn.bing.com"}
+    return "browser:" + hosts.get(engine, engine)
+
+
 # Playwright Sync API 不能在 asyncio 事件循环所在线程使用（FastMCP 工具运行在
 # asyncio 循环里），因此放到专用后台线程执行，通过队列通信。
 # 采用 worker 池：进程级复用 BROWSER_POOL_SIZE 个后台线程，每个线程持有独立的
@@ -392,13 +424,21 @@ def _browser_worker(req_q):
                     except Exception:
                         pass
             elif search_query:
-                # 模拟真实用户：打开搜索首页 -> 在输入框填入关键词 -> 触发搜索按钮。
-                # 按首页结构自动适配两种搜索引擎：
+                # 模拟真实用户：打开搜索页 -> 在输入框填入关键词 -> 触发搜索。
+                # 按起始页结构自动适配各引擎：
                 #   360(so.com)：textarea#search-ai-textarea + button.search-ai__submit
+                #   头条(so.toutiao.com)：input[name=keyword] + form.submit()（回车不触发）
                 #   bing：input#sb_form_q + 表单 submit
                 # 交互路径带完整参数，避免直接拼 URL 时的查询改写/实体泛化。
                 page.goto(url, timeout=timeout * 1000, wait_until="domcontentloaded")
+                # 起始页输入框可能是异步渲染，短暂等待避免误判为 bing 分支
+                try:
+                    page.wait_for_selector("#search-ai-textarea, input[name=keyword], #sb_form_q",
+                                           state="attached", timeout=4000)
+                except Exception:
+                    pass
                 so_box = page.locator("#search-ai-textarea")
+                tt_box = page.locator('input[name="keyword"]')
                 if so_box.count() > 0:
                     # 360 搜索（AI 首页）：填入 textarea，点搜索按钮提交
                     so_box.first.fill(search_query)
@@ -413,6 +453,28 @@ def _browser_worker(req_q):
                     page.wait_for_load_state("domcontentloaded", timeout=timeout * 1000)
                     try:
                         page.wait_for_selector("li.res-list h3 a", state="attached",
+                                               timeout=min(timeout * 1000, 5000))
+                    except Exception:
+                        pass
+                elif tt_box.count() > 0:
+                    # 头条搜索：结果页输入框填词，form.submit() 触发（回车走 SPA 内部逻辑不跳转）
+                    tt_box.first.fill(search_query)
+                    try:
+                        page.evaluate(
+                            "() => { const f=document.querySelector('input[name=keyword]').closest('form');"
+                            " if(f) f.submit(); }")
+                    except Exception:
+                        tt_box.first.press("Enter")
+                    # 头条结果页是异步填充，轮询等待列表出现足够条数（比固定 sleep 稳）
+                    for _ in range(12):
+                        try:
+                            page.wait_for_timeout(700)
+                            if page.locator(".result-content").count() >= 3:
+                                break
+                        except Exception:
+                            break
+                    try:
+                        page.wait_for_selector(".result-content", state="attached",
                                                timeout=min(timeout * 1000, 5000))
                     except Exception:
                         pass
@@ -513,20 +575,16 @@ def _render_with_browser(url, timeout=BROWSER_TIMEOUT, wait_fast=False):
         return ""
 
 
-def _search_home_with_browser(query, timeout=BROWSER_TIMEOUT):
-    """交互式搜索：打开搜索首页，在输入框填入 query 并触发搜索，返回结果页 HTML。
+def _search_home_with_browser(query, timeout=BROWSER_TIMEOUT, engine="so"):
+    """交互式搜索：打开指定搜索引擎的起始页，填词并触发搜索，返回结果页 HTML。
 
     与 _render_with_browser 的区别是走"真实用户交互"路径（见 _browser_worker 内注释），
-    可避免 bing 对直接拼链接的中文长尾查询做错误的查询改写。首页 URL 从
-    SEARCH_FALLBACK_URL 的 origin 推导，保证与浏览器检索入口同源、且经过安全校验。
+    可避免搜索引擎对直接拼链接的中文长尾查询做错误的查询改写。起始页由 engine 决定：
+    so -> 360 首页，toutiao -> 头条搜索页，bing -> bing 首页。
     """
     if not HAS_PLAYWRIGHT:
         return ""
-    try:
-        parsed = urlparse(SEARCH_FALLBACK_URL)
-        home_url = f"{parsed.scheme}://{parsed.netloc}/"
-    except Exception:
-        home_url = "https://www.so.com/"
+    home_url = _engine_start_url(engine, query)
     if not _is_safe_url(home_url):
         logger.warning("搜索首页 URL 未通过安全校验: %s", home_url)
         return ""
@@ -768,45 +826,149 @@ def _parse_so_html(html, limit, source):
     return parsed
 
 
+def _parse_toutiao_html(html, limit, source, resolve_urls=True):
+    """解析头条搜索结果页 HTML，返回 [{title,url,snippet,source}, ...]。
+
+    条目为 div.result-content，标题取首个 a 的文本（用空分隔拼接避免 <strong>
+    高亮插入空格），摘要取 .l-natural_summary。真实 URL 分两种：
+      1) 外链结果：cr-params JSON 的 url 里含 h5_url=真实地址，直接解码；
+      2) 头条自有文章：cr-params.url 为 null，href 是 /search/jump?...jtoken=，
+         需跟随一次重定向，从最终 URL 的 h5_url 参数取真实地址。
+    第 2 种并发解析（10 条约 1 秒），失败则保留 jump 链接（仍可点击跳转）。
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    cards = soup.select(".result-content")
+    if not cards:
+        return []
+
+    items = []  # (title, url_or_jump, snippet, need_resolve)
+    for d in cards:
+        a = d.select_one("a")
+        if not a:
+            continue
+        title = _node_text(a)
+        if not title:
+            continue
+        # 摘要：正文摘要在 .l-natural_summary，含 span.line-clamp-2
+        cap = d.select_one(".l-natural_summary") or d.select_one(".line-clamp-2")
+        snippet = _node_text(cap)
+        if len(snippet) > limit:
+            snippet = snippet[:limit] + "..."
+
+        url = ""
+        need_resolve = False
+        cp = d.get("cr-params") or ""
+        if cp:
+            try:
+                obj = json.loads(cp)
+                raw_url = obj.get("url") or ""
+                m = re.search(r"h5_url=([^&]+)", raw_url)
+                if m:
+                    url = unquote(m.group(1))
+                elif raw_url.startswith(("http://", "https://")):
+                    url = raw_url
+            except Exception:
+                pass
+        if not url:
+            href = (a.get("href") or "").strip()
+            if href.startswith("/"):
+                href = "https://so.toutiao.com" + href
+            url = href
+            need_resolve = bool(href) and "/search/jump" in href
+        items.append((title, url, snippet, need_resolve))
+
+    if resolve_urls:
+        need_idx = [i for i, it in enumerate(items) if it[3]]
+        if need_idx:
+            def resolve_one(i):
+                href = items[i][1]
+                try:
+                    r = requests.get(href, headers={"User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")},
+                        allow_redirects=True, timeout=8)
+                    m = re.search(r"h5_url=([^&]+)", r.url)
+                    if m:
+                        return i, unquote(m.group(1))
+                    if r.url.startswith(("http://", "https://")) and "so.toutiao.com" not in r.url:
+                        return i, r.url
+                except Exception:
+                    pass
+                return i, None
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(10, len(need_idx))) as ex:
+                for i, real in ex.map(resolve_one, need_idx):
+                    if real:
+                        title, _, snippet, _ = items[i]
+                        items[i] = (title, real, snippet, False)
+
+    parsed = []
+    for title, url, snippet, _ in items:
+        # 过滤掉"相关搜索"这类站内跳转（无真实内容页）
+        if "/search?" in url and "keyword=" in url:
+            continue
+        if not url or not _is_safe_url(url):
+            continue
+        parsed.append({"title": title, "url": url, "snippet": snippet, "source": source})
+    return parsed
+
+
 def _parse_search_html(html, limit, source):
-    """按页面结构自动选择解析器：360 结果页用 li.res-list，bing 用 li.b_algo。"""
+    """按页面结构自动选择解析器：360 结果页用 li.res-list，
+    头条用 div.result-content，bing 用 li.b_algo。"""
     if "res-list" in html:
         return _parse_so_html(html, limit, source)
+    if "result-content" in html:
+        return _parse_toutiao_html(html, limit, source)
     return _parse_bing_html(html, limit, source)
 
 
-def _search_via_browser(query, count, limit):
-    """浏览器搜索：用无头浏览器交互搜索并解析结果（默认 360，兼容 bing）。
+def _search_via_browser(query, count, limit, engine="so"):
+    """浏览器搜索单路：用无头浏览器交互搜索并解析结果。
 
-    模拟真实用户打开搜索首页 -> 输入框填词 -> 触发搜索按钮，避免直接拼 URL
-    导致的查询改写/实体泛化。复用进程级 Playwright worker 池，失败时返回空列表。
+    engine: so（360）/ toutiao（头条）/ bing。模拟真实用户打开起始页 ->
+    输入框填词 -> 触发搜索，避免直接拼 URL 导致的查询改写/实体泛化。
+    复用进程级 Playwright worker 池，失败时返回空列表。
     """
     if not HAS_PLAYWRIGHT:
         return []
-    label = _search_source_label()
-    # 主路径：交互搜索（worker 按首页结构自动适配 360 / bing）
-    html = _search_home_with_browser(query, timeout=BROWSER_TIMEOUT)
+    label = _engine_source_label(engine)
+    # 主路径：交互搜索
+    html = _search_home_with_browser(query, timeout=BROWSER_TIMEOUT, engine=engine)
     if html:
         try:
             parsed = _parse_search_html(html, limit, label)
             if parsed:
+                logger.info("浏览器搜索命中 engine=%s 结果数=%d", engine, len(parsed))
                 return parsed[:count]
-            logger.warning("交互搜索未解析出结果，尝试直接拼链接兜底: %s", query)
+            logger.warning("交互搜索未解析出结果 engine=%s，尝试直拼链接兜底: %s", engine, query)
         except Exception as e:
-            logger.warning("交互搜索解析失败: %s", e)
-    # 兜底路径：交互方式失败时退回直接拼 URL
-    target = SEARCH_FALLBACK_URL.replace("{query}", quote(query))
+            logger.warning("交互搜索解析失败 engine=%s: %s", engine, e)
+    # 兜底路径：交互失败时先重试一次交互（头条异步渲染波动较大），再退回直拼 URL
+    if engine == "toutiao":
+        retry_html = _search_home_with_browser(query, timeout=BROWSER_TIMEOUT, engine=engine)
+        if retry_html:
+            try:
+                parsed = _parse_search_html(retry_html, limit, label)
+                if parsed:
+                    logger.info("头条交互重试成功，结果数=%d", len(parsed))
+                    return parsed[:count]
+            except Exception:
+                pass
+        target = "https://so.toutiao.com/search?keyword=" + quote(query)
+    else:
+        target = SEARCH_FALLBACK_URL.replace("{query}", quote(query))
     if not _is_safe_url(target):
         logger.warning("浏览器搜索 URL 未通过安全校验: %s", target)
         return []
     html = _render_with_browser(target, timeout=BROWSER_TIMEOUT, wait_fast=True)
     if not html:
-        logger.warning("浏览器搜索未获取到页面: %s", target)
+        logger.warning("浏览器搜索未获取到页面 engine=%s: %s", engine, target)
         return []
     try:
         parsed = _parse_search_html(html, limit, label)
     except Exception as e:
-        logger.warning("浏览器搜索解析失败: %s", e)
+        logger.warning("浏览器搜索解析失败 engine=%s: %s", engine, e)
         return []
     return parsed[:count]
 
@@ -902,71 +1064,72 @@ def _relevance_score(query, item):
 
 
 def search(query: str, count: int = 0) -> str:
-    """并行调用 SearXNG 与浏览器检索，合并去重后返回精简的标题/链接/摘要列表。
+    """多路浏览器搜索引擎并行检索，SearXNG 兜底，合并去重后返回标题/链接/摘要。
 
-    两路搜索同时进行：SearXNG 与无头浏览器检索公开搜索页（bing）。
-    结果按 URL 去重、交错合并，最终返回条数由 SEARCH_RESULT_COUNT 决定（默认 16）。
-    摘要长度由 SEARXNG_SNIPPET_LEN 决定，默认 300，夹到 50..2000。
+    主通道：SEARCH_ENGINES 中的引擎（默认 so + toutiao）并行交互搜索，各自解析；
+    合并按 URL 去重、交错均衡，再按相关性重排。仅当浏览器通道合并结果少于
+    SEARCH_FALLBACK_MIN 条时，才调用 SearXNG 补位（避免其低质结果污染主线）。
+    条数由 SEARCH_RESULT_COUNT 决定（默认 16），摘要长度由 SEARXNG_SNIPPET_LEN 决定。
     """
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 
     limit = _env_limit("SEARXNG_SNIPPET_LEN", DEFAULT_SNIPPET_LEN,
                        MIN_SNIPPET_LEN, MAX_SNIPPET_LEN)
     language = os.getenv("SEARXNG_LANGUAGE", "zh")
-    # 两路结果常同源（都来自 bing 系），去重会缩水，故每路多取候选留余量
+    # 每路多取候选留去重余量
     candidate = max(SEARCH_RESULT_COUNT * 2, 20)
-
-    def run_searxng():
-        try:
-            return _search_via_searxng(query, candidate, limit, language,
-                                       timeout=SEARCH_SX_TIMEOUT)
-        except Exception as e:
-            logger.warning("SearXNG 搜索失败: %s", e)
-            return []
-
-    def run_browser():
-        try:
-            return _search_via_browser(query, candidate, limit)
-        except Exception as e:
-            logger.warning("浏览器搜索失败: %s", e)
-            return []
 
     pool = None
     try:
+        browser_batches = []   # 各引擎结果列表
+        used_engines = []
         sx_results = []
-        br_results = []
-        # 两路并行：浏览器路走专用 Playwright 后台线程，SearXNG 路为独立 HTTP 请求，
-        # 二者互不阻塞；浏览器通道关闭时仅跑 SearXNG 单路。
-        if SEARCH_BROWSER_FALLBACK and HAS_PLAYWRIGHT:
-            from concurrent.futures import TimeoutError as FutureTimeout
-            # 不用 with：上下文管理器退出时会等待所有任务结束，慢路会把已经拿到的
-            # 快路结果也拖住（客户端常因此超时取消）。拿到结果后直接 shutdown 即可。
-            pool = ThreadPoolExecutor(max_workers=2)
-            sx_future = pool.submit(run_searxng)
-            br_future = pool.submit(run_browser)
-            # 两路并行，但 SearXNG 上游慢时不等它拖累整体：超时即放弃该路，
-            # 用已返回的浏览器路结果作答（browser 路通常 1-3 秒）。
-            try:
-                sx_results = sx_future.result(timeout=SEARCH_SX_TIMEOUT)
-            except FutureTimeout:
-                logger.warning("SearXNG 路超时(>%ss)，本轮仅用浏览器路结果", SEARCH_SX_TIMEOUT)
-                sx_future.cancel()
-                sx_results = []
-            # 浏览器交互搜索比直接拼 URL 多一次首页导航，给足超时但仍有上限，
-            # 避免极端卡顿拖垮整个请求。
-            try:
-                br_results = br_future.result(timeout=BROWSER_TIMEOUT + 15)
-            except FutureTimeout:
-                logger.warning("浏览器路超时，本轮仅用 SearXNG 结果")
-                br_future.cancel()
-                br_results = []
-        else:
-            sx_results = run_searxng()
 
-        merged = _merge_results(br_results, sx_results)
-        # 按相关性重排：搜索引擎对强实体词可能锁定百科/官网，把真正命中长尾意图的
-        # 结果埋在后面。这里按查询词匹配度统一排序，相关结果靠前（稳定排序，同分
-        # 保留原交错顺序）。对所有查询通用，无特判。
+        if SEARCH_BROWSER_FALLBACK and HAS_PLAYWRIGHT:
+            # 浏览器各引擎并行提交；每个 _search_via_browser 内部把任务放进
+            # Playwright worker 池（大小 BROWSER_POOL_SIZE），两引擎正好各占一个。
+            pool = ThreadPoolExecutor(max_workers=max(len(SEARCH_ENGINES), 1))
+            futures = {}
+            for engine in SEARCH_ENGINES:
+                futures[engine] = pool.submit(
+                    lambda e=engine: _search_via_browser(query, candidate, limit, e))
+
+            for engine, fut in futures.items():
+                try:
+                    batch = fut.result(timeout=BROWSER_TIMEOUT + 15)
+                except FutureTimeout:
+                    logger.warning("浏览器搜索超时 engine=%s", engine)
+                    fut.cancel()
+                    batch = []
+                except Exception as e:
+                    logger.warning("浏览器搜索失败 engine=%s: %s", engine, e)
+                    batch = []
+                browser_batches.append(batch)
+                used_engines.append(engine)
+
+            # 浏览器结果不足时才启用 SearXNG 兜底
+            browser_total = sum(len(b) for b in browser_batches)
+            if browser_total < SEARCH_FALLBACK_MIN:
+                logger.info("浏览器结果不足(%d<%d)，启用 SearXNG 兜底",
+                            browser_total, SEARCH_FALLBACK_MIN)
+                try:
+                    sx_results = _search_via_searxng(
+                        query, candidate, limit, language, timeout=SEARCH_SX_TIMEOUT)
+                except Exception as e:
+                    logger.warning("SearXNG 兜底失败: %s", e)
+                    sx_results = []
+        else:
+            # 浏览器通道关闭：SearXNG 作为唯一来源
+            try:
+                sx_results = _search_via_searxng(
+                    query, candidate, limit, language, timeout=SEARCH_SX_TIMEOUT)
+            except Exception as e:
+                logger.warning("SearXNG 搜索失败: %s", e)
+
+        # 合并去重：先合并各浏览器引擎（交错均衡），再补 SearXNG
+        merged = _merge_results(*browser_batches) if browser_batches else []
+        merged = _merge_results(merged, sx_results)
+        # 按相关性重排：把真正命中长尾意图的结果顶前（稳定排序，同分保留原顺序）
         merged.sort(key=lambda it: -_relevance_score(query, it))
         results = merged[:SEARCH_RESULT_COUNT]
         for idx, item in enumerate(results, 1):
@@ -982,7 +1145,6 @@ def search(query: str, count: int = 0) -> str:
                 "results": [],
             }, ensure_ascii=False)
 
-        # 汇总每条结果实际采用的来源（去重后两路可能只保留其中一路）
         adopted = {}
         for item in results:
             s = item.get("source", "unknown")
@@ -993,8 +1155,10 @@ def search(query: str, count: int = 0) -> str:
             "count": len(results),
             "source": "merged",
             "sources": {
+                "engines": used_engines,
+                "browser_candidates": [len(b) for b in browser_batches],
                 "searxng_candidates": len(sx_results),
-                "browser_candidates": len(br_results),
+                "searxng_used": bool(sx_results),
                 "adopted": adopted,
             },
             "snippet_limit": limit,

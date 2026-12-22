@@ -25,7 +25,7 @@
 ## 环境要求
 
 - Python >= 3.13（本地直接运行若不装 Playwright，会自动跳过浏览器渲染兜底，不影响其他能力）
-- 一个可用的 [SearXNG](https://github.com/searxng/searxng) 实例（需开启 JSON 输出格式）
+- 主搜索走内置无头浏览器（360 + 头条），无需额外服务；[SearXNG](https://github.com/searxng/searxng) 仅作兜底，可选（需开启 JSON 输出格式）
 - Docker 部署使用 glibc 版基础镜像（`3.13-bookworm`），因无头浏览器不支持 musl 环境
 
 ## 本地运行
@@ -65,15 +65,16 @@ docker compose up -d --build
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `SEARXNG_HOST` | `http://localhost:8080` | SearXNG 服务地址（需支持 `?format=json`） |
+| `SEARXNG_HOST` | `http://localhost:8080` | SearXNG 服务地址（需支持 `?format=json`），仅作兜底 |
 | `SEARXNG_SNIPPET_LEN` | `300` | 搜索摘要截断字符数，范围 50–2000；当前 compose 配为 `500` |
-| `SEARXNG_ENGINES` | `bing` | SearXNG 只启用指定引擎（逗号分隔）。默认仅 bing，避免 baidu/google/duckduckgo 等被封或超时的引擎把单次请求拖到十几秒；留空则不限制 |
-| `SEARXNG_COUNT` | `8` | 每次搜索返回条数，范围 1–20 |
+| `SEARXNG_ENGINES` | `bing,360search` | SearXNG 兜底时启用的引擎（逗号分隔）；留空则不限制 |
 | `SEARXNG_LANGUAGE` | `zh` | 搜索语言 |
-| `SEARCH_BROWSER_FALLBACK` | `1` | 浏览器搜索通道：与 SearXNG 并行检索公开搜索页（`1` 开 / `0` 关，关闭则仅用 SearXNG 单路） |
-| `SEARCH_RESULT_COUNT` | `16` | 并行搜索合并去重后返回的结果条数上限，范围 1–40；实际条数取决于搜索源返回的不同结果数（当前数据源约 10 条） |
-| `SEARCH_SX_TIMEOUT` | `3` | 并行搜索时等待 SearXNG 路的最长秒数，超时则放弃该路、只用浏览器路结果，避免被慢路拖累 |
-| `SEARCH_FALLBACK_URL` | `https://cn.bing.com/search?q={query}` | 浏览器检索入口，用于推导搜索首页地址（其域名即搜索首页）及作为兜底链接模板；需指向公网可访问地址。浏览器会打开其首页、在搜索框输入关键词再提交搜索 |
+| `SEARCH_BROWSER_FALLBACK` | `1` | 浏览器搜索主通道（`1` 开 / `0` 关，关闭则仅用 SearXNG） |
+| `SEARCH_ENGINES` | `so,toutiao` | 浏览器并行搜索引擎（逗号分隔）：`so`=360 搜索、`toutiao`=头条搜索、`bing`=兼容入口。两路同时检索后合并去重 |
+| `SEARCH_FALLBACK_MIN` | `3` | 兜底阈值：浏览器通道合并结果少于该条数时才调用 SearXNG 补位 |
+| `SEARCH_RESULT_COUNT` | `16` | 合并去重后返回的结果条数上限，范围 1–40 |
+| `SEARCH_SX_TIMEOUT` | `3` | SearXNG 兜底请求的最长等待秒数 |
+| `SEARCH_FALLBACK_URL` | `https://www.so.com/s?q={query}` | 360 搜索的兜底链接模板（交互失败时直拼访问）；需指向公网可访问地址 |
 | `FETCH_MAX_LENGTH` | `4000` | `fetch_url` 正文截断字符数，范围 500–50000；当前 compose 配为 `6000` |
 | `FETCH_TIMEOUT` | `8` | `fetch_url` 单次请求超时秒数，慢站点可调大 |
 | `FETCH_ALLOW_INSECURE_SSL` | `1` | SSL 证书校验失败时是否降级为不校验证书重试（`1` 开 / `0` 关）；不少站点证书链不全，开启可正常抓取 |
@@ -94,7 +95,7 @@ docker compose up -d --build
 
 ### 搜索策略
 
-`web_search` 同时从 SearXNG 与内置浏览器两路获取候选结果，两路并行互不阻塞；结果按链接去重、交错合并后返回，上限由 `SEARCH_RESULT_COUNT` 控制（默认 16）。实际条数取决于搜索源返回的不同链接数。浏览器一路会像真实用户一样打开搜索首页、在输入框填入关键词并提交搜索，以获得更准确的结果；仅当该方式无法取得结果时才退回直接访问搜索链接。每条结果的 `source` 字段标明其采用来源（如 `searxng:bing`、`browser:cn.bing.com`），响应中的 `sources` 字段汇总两路候选数与各自被采用的条数。当其中一路质量不佳或不可用时，另一路仍能返回有效结果。返回的仅是标题、链接和简短摘要，需要正文时请调用 `fetch_url`。
+`web_search` 以内置浏览器为**主通道**，按 `SEARCH_ENGINES`（默认 `so,toutiao`）并行检索 360 搜索与头条搜索，两路互不阻塞；结果按链接去重、交错合并后返回，上限由 `SEARCH_RESULT_COUNT` 控制（默认 16）。浏览器像真实用户一样打开搜索页、在输入框填入关键词并提交搜索，以获得更准确的中文长尾结果；仅当交互方式取不到结果时才退回直接访问搜索链接。SearXNG 作为**兜底**：仅当浏览器通道合并结果少于 `SEARCH_FALLBACK_MIN`（默认 3）条时才调用，避免其低质结果污染主线。每条结果的 `source` 字段标明采用来源（如 `browser:www.so.com`、`browser:so.toutiao.com`、`searxng:bing`），响应中的 `sources` 字段列出启用的引擎、各路候选数、是否用了兜底及各自被采用的条数。当其中一路被验证页拦截或无结果时，另一路仍能返回有效结果。返回的仅是标题、链接和简短摘要，需要正文时请调用 `fetch_url`。
 
 `smzdm_deals` 携带浏览器请求身份访问好价站点，解析结果卡片返回标题、链接、现价、原价、平台、发布时间、概览等字段。支持两种模式：
 
@@ -136,7 +137,7 @@ docker compose up -d --build
 main.py                       # MCP 服务入口与工具注册
 mcp_tools/
   ├── time_tools.py           # 日历/农历/日期计算
-  └── web_search_tools.py     # 并行搜索（SearXNG + 浏览器）与网页正文抓取
+  └── web_search_tools.py     # 并行搜索（360 + 头条浏览器主通道，SearXNG 兜底）与网页正文抓取
 requirements.txt              # 运行依赖
 pyproject.toml / uv.lock      # 项目元数据与锁定依赖
 Dockerfile / Dockerfile.optimized
