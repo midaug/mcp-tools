@@ -1,4 +1,5 @@
 import os
+import asyncio
 from typing import Optional
 
 from fastmcp import FastMCP
@@ -35,7 +36,7 @@ def get_current_time() -> TextContent:
 
 
 @mcp.tool()
-def web_search(query: str) -> TextContent:
+async def web_search(query: str) -> TextContent:
     """搜索互联网，获取实时/最新信息，返回候选网页的标题、链接和简短摘要。
 
     工作流程：本工具只做"发现"——返回的是简短摘要，不足以回答细节问题。
@@ -63,14 +64,16 @@ def web_search(query: str) -> TextContent:
         query: 搜索关键词，按上述方法组织。
     """
     try:
-        info = web_search_tools.search(query)
+        # 放到线程池执行，避免同步实现阻塞事件循环：模型并发调用多个 web_search
+        # 时，FastMCP 默认会把同步工具串行化，改用 to_thread 让它们真正并行。
+        info = await asyncio.to_thread(web_search_tools.search, query)
         return TextContent(type="text", text=info)
     except Exception as e:
         return TextContent(type="text", text=f"工具执行错误: {str(e)}")
 
 
 @mcp.tool()
-def fetch_url(url: str) -> TextContent:
+async def fetch_url(url: str) -> TextContent:
     """读取单个网页的正文，用于深入了解某个具体页面。
 
     web_search 返回摘要后，用本工具抓取选定链接的正文再作答。也可直接读取
@@ -86,7 +89,7 @@ def fetch_url(url: str) -> TextContent:
             return TextContent(type="text", text="参数错误: url 不能为空")
         if not target.lower().startswith(("http://", "https://")):
             return TextContent(type="text", text="参数错误: url 必须以 http:// 或 https:// 开头")
-        result = web_search_tools.fetch_web_content(target)
+        result = await asyncio.to_thread(web_search_tools.fetch_web_content, target)
         if not result.text:
             reason = web_search_tools.describe_fetch_error(result.error)
             return TextContent(type="text", text=f"抓取失败：{reason} 网址: {target}")
@@ -98,7 +101,7 @@ def fetch_url(url: str) -> TextContent:
 
 
 @mcp.tool()
-def smzdm_deals(query: str = None, min_price: Optional[float] = None,
+async def smzdm_deals(query: str = None, min_price: Optional[float] = None,
                 max_price: Optional[float] = None, category: str = None) -> TextContent:
     """查询什么值得买（smzdm）的历史优惠/好价与热门榜单。
 
@@ -125,7 +128,8 @@ def smzdm_deals(query: str = None, min_price: Optional[float] = None,
             好价首页、24小时最热、12小时最热、绝对值、历史低价、热评好价。
     """
     try:
-        info = smzdm_tools.search_deals(query, min_price, max_price, category)
+        info = await asyncio.to_thread(
+            smzdm_tools.search_deals, query, min_price, max_price, category)
         return TextContent(type="text", text=info)
     except Exception as e:
         return TextContent(type="text", text=f"工具执行错误: {str(e)}")
