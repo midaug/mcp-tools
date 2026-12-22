@@ -46,12 +46,12 @@ SEARCH_BROWSER_FALLBACK = os.getenv("SEARCH_BROWSER_FALLBACK", "1").lower() not 
 # 实测二者同时出现会把 cn.bing.com 切到"国际版"索引，中文长尾查询返回空/泛化结果；
 # 只用纯 q（bing 自动识别为国内版）才能得到与浏览器一致的正确结果。
 SEARCH_FALLBACK_URL = os.getenv("SEARCH_FALLBACK_URL", "https://cn.bing.com/search?q={query}")
-# SearXNG 只启用指定引擎（逗号分隔）。默认仅 bing：
-# SearXNG 会等所有启用引擎返回/超时后才汇总，若开启十几个引擎，其中 baidu/google/
-# duckduckgo 等被封或超时的引擎会把单次请求拖到 15 秒以上，导致并行搜索里这一路
-# 总是超时被丢弃。限定为稳定可用的 bing 后，单次请求约 0.2 秒即可返回。
-# 需要多引擎时按需覆盖，例如 SEARXNG_ENGINES=bing,duckduckgo；留空则不限制。
-SEARXNG_ENGINES = os.getenv("SEARXNG_ENGINES", "bing").strip()
+# SearXNG 启用的引擎（逗号分隔）。默认 bing + 360search 双源互补：
+# bing 对强实体词（如"龙湖"/"存储芯片"）会锁定百科/官网实体、忽略长尾意图，
+# 360 搜索对这类中文长尾召回更好，两路互补再由相关性排序把命中意图的结果顶前。
+# 实测双引擎汇总仅约 0.2 秒，不会像开启十几个引擎那样被封/超时的源拖垮。
+# 需要调整时按需覆盖，例如 SEARXNG_ENGINES=bing；留空则不限制。
+SEARXNG_ENGINES = os.getenv("SEARXNG_ENGINES", "bing,360search").strip()
 # 并行搜索最终返回的结果条数（两路合并去重后截取，默认 16）
 try:
     SEARCH_RESULT_COUNT = int(os.getenv("SEARCH_RESULT_COUNT", "16") or 16)
@@ -808,6 +808,50 @@ def _merge_results(*batches):
     return merged
 
 
+def _query_terms(query):
+    """把查询拆成匹配单元：中文相邻二字 bigram + 英文/数字整词。
+
+    中文不做分词（无依赖），用 bigram 近似：例如"泗泾天街开工"拆成
+    泗泾/泾天/天街/街开/开工，能覆盖长尾意图词，又避免单字（如"泗"）误命中。
+    """
+    words = re.findall(r"[a-zA-Z][a-zA-Z0-9]*|\d+", query.lower())
+    zh = re.sub(r"[a-zA-Z0-9\s]+", "", query)
+    grams = [zh[i:i + 2] for i in range(len(zh) - 1)] if len(zh) >= 2 else ([zh] if zh else [])
+    return words + grams
+
+
+def _relevance_score(query, item):
+    """通用相关性打分：查询结果与 query 的匹配程度，用于把相关结果排到前面。
+
+    解决搜索引擎对强实体词（如"龙湖"/"存储芯片"）锁定百科实体、
+    忽略长尾意图词导致前几条全是官网/百科的问题。纯按字面匹配，
+    不针对任何具体 query 特判，对所有查询通用。
+    - 标题命中权重 2，摘要命中权重 1；
+    - 命中比例为主，命中绝对数为辅（长查询不会因命中少被埋没）；
+    - 轻微惩罚百科/聚合门户首页，进一步降低泛化结果排序。
+    """
+    terms = _query_terms(query)
+    if not terms:
+        return 0.0
+    title = (item.get("title") or "").lower()
+    snippet = (item.get("snippet") or "").lower()
+    hit = 0.0
+    for t in terms:
+        if t in title:
+            hit += 2.0
+        elif t in snippet:
+            hit += 1.0
+    ratio = sum(1.0 for t in terms if t in title or t in snippet) / len(terms)
+    url = (item.get("url") or "").lower()
+    # 轻微降权：百科/知道/问答聚合与站点首页（实体泛化高发区）
+    penalty = 0.0
+    if any(d in url for d in ("baike.baidu.com", "zhidao.baidu.com", "zhihu.com/question")):
+        penalty = 0.35
+    if re.match(r"https?://[^/]+/?$", url):  # 纯站点首页，无路径
+        penalty += 0.2
+    return ratio * 10 + hit - penalty * 10
+
+
 def search(query: str, count: int = 0) -> str:
     """并行调用 SearXNG 与浏览器检索，合并去重后返回精简的标题/链接/摘要列表。
 
@@ -871,6 +915,10 @@ def search(query: str, count: int = 0) -> str:
             sx_results = run_searxng()
 
         merged = _merge_results(br_results, sx_results)
+        # 按相关性重排：搜索引擎对强实体词可能锁定百科/官网，把真正命中长尾意图的
+        # 结果埋在后面。这里按查询词匹配度统一排序，相关结果靠前（稳定排序，同分
+        # 保留原交错顺序）。对所有查询通用，无特判。
+        merged.sort(key=lambda it: -_relevance_score(query, it))
         results = merged[:SEARCH_RESULT_COUNT]
         for idx, item in enumerate(results, 1):
             item["index"] = idx
