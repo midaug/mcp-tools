@@ -843,10 +843,12 @@ def _relevance_score(query, item):
             hit += 1.0
     ratio = sum(1.0 for t in terms if t in title or t in snippet) / len(terms)
     url = (item.get("url") or "").lower()
-    # 轻微降权：百科/知道/问答聚合与站点首页（实体泛化高发区）
+    # 轻微降权：百科/知道/问答、泛视频聚合、搜索跳转页与站点首页（实体泛化/低质高发区）
     penalty = 0.0
     if any(d in url for d in ("baike.baidu.com", "zhidao.baidu.com", "zhihu.com/question")):
-        penalty = 0.35
+        penalty += 0.35
+    if any(d in url for d in ("haokan.baidu.com", "ai.so.com", "so.com/search")):
+        penalty += 0.5  # 泛视频聚合 / 搜索跳转页，多为标题党或二次聚合
     if re.match(r"https?://[^/]+/?$", url):  # 纯站点首页，无路径
         penalty += 0.2
     return ratio * 10 + hit - penalty * 10
