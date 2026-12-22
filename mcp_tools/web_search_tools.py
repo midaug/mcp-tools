@@ -41,11 +41,13 @@ FETCH_BROWSER_FALLBACK = os.getenv("FETCH_BROWSER_FALLBACK", "1").lower() not in
 # 是否启用浏览器搜索通道：并行模式下作为主力搜索源之一与 SearXNG 同时检索（默认开）
 # 设为 0 则退回仅使用 SearXNG 单路。
 SEARCH_BROWSER_FALLBACK = os.getenv("SEARCH_BROWSER_FALLBACK", "1").lower() not in ("0", "false", "no")
-# 浏览器搜索使用的搜索引擎入口（默认国内可直连的 cn.bing.com）
-# 注意：不要加 mkt=zh-CN&setlang=zh-hans 这类市场/语言参数。
-# 实测二者同时出现会把 cn.bing.com 切到"国际版"索引，中文长尾查询返回空/泛化结果；
-# 只用纯 q（bing 自动识别为国内版）才能得到与浏览器一致的正确结果。
-SEARCH_FALLBACK_URL = os.getenv("SEARCH_FALLBACK_URL", "https://cn.bing.com/search?q={query}")
+# 浏览器搜索使用的搜索引擎入口（默认 360 搜索 www.so.com）。
+# bing 对中文强实体词（如"龙湖"/"存储芯片"）会稳定锁定百科/官网实体、忽略长尾
+# 意图，实测无法可靠绕开；360 对中文长尾召回明显更好，故浏览器主通道改用 360。
+# 交互路径为：打开首页 -> textarea#search-ai-textarea 填词 -> 点 .search-ai__submit。
+# 需要切回 bing 时可覆盖此变量为 https://cn.bing.com/search?q={query}（worker 会自动
+# 识别 bing 首页结构并适配）。
+SEARCH_FALLBACK_URL = os.getenv("SEARCH_FALLBACK_URL", "https://www.so.com/s?q={query}")
 # SearXNG 启用的引擎（逗号分隔）。默认 bing + 360search 双源互补：
 # bing 对强实体词（如"龙湖"/"存储芯片"）会锁定百科/官网实体、忽略长尾意图，
 # 360 搜索对这类中文长尾召回更好，两路互补再由相关性排序把命中意图的结果顶前。
@@ -390,37 +392,50 @@ def _browser_worker(req_q):
                     except Exception:
                         pass
             elif search_query:
-                # 模拟真实用户：打开搜索首页 -> 在输入框填入关键词 -> 回车触发搜索。
-                # 实测这比直接拼 /search?q= 链接稳定得多：直接拼链接时 bing 会对中文长尾
-                # 做查询改写（丢弃长尾、只留高频短词），而交互路径会带上 form/pq 等一整套
-                # 参数，bing 识别为真实搜索，返回与浏览器一致的正确结果。
+                # 模拟真实用户：打开搜索首页 -> 在输入框填入关键词 -> 触发搜索按钮。
+                # 按首页结构自动适配两种搜索引擎：
+                #   360(so.com)：textarea#search-ai-textarea + button.search-ai__submit
+                #   bing：input#sb_form_q + 表单 submit
+                # 交互路径带完整参数，避免直接拼 URL 时的查询改写/实体泛化。
                 page.goto(url, timeout=timeout * 1000, wait_until="domcontentloaded")
-                box = page.locator("#sb_form_q")
-                if box.count() == 0:
-                    # 首页结构变化时退回到 OR 选择器，仍找不到则抛错由外层兜底
-                    box = page.locator("input[name=q]")
-                box.fill(search_query)
-                # 直接提交表单，而不是按回车：fill 会触发 bing 的联想词下拉，
-                # 回车偶尔会选中第一条联想词（例如只留“存储”），导致返回百科泛页。
-                # 表单 submit 始终使用输入框里的完整 query，也绕开隐藏不可点的按钮。
-                try:
-                    page.evaluate("() => document.querySelector('#sb_form').submit()")
-                except Exception:
-                    box.press("Enter")
-                # submit() 是异步导航，wait_for_load_state 可能命中提交前的旧页面；
-                # 先等地址真正变成 /search，再等结果节点出现。
-                try:
-                    page.wait_for_url("**/search?*", timeout=min(timeout * 1000, 8000))
-                except Exception:
-                    pass
-                page.wait_for_load_state("domcontentloaded", timeout=timeout * 1000)
-                # 结果页偶发异步填充，固定 sleep 不够稳：等结果条目真正出现，
-                # 否则会拿到空 HTML 再走直接拼链接兜底（既慢又容易被改写）。
-                try:
-                    page.wait_for_selector("li.b_algo h2 a", state="attached",
-                                           timeout=min(timeout * 1000, 5000))
-                except Exception:
-                    pass
+                so_box = page.locator("#search-ai-textarea")
+                if so_box.count() > 0:
+                    # 360 搜索（AI 首页）：填入 textarea，点搜索按钮提交
+                    so_box.first.fill(search_query)
+                    try:
+                        page.locator(".search-ai__submit").first.click(timeout=5000)
+                    except Exception:
+                        so_box.first.press("Enter")
+                    try:
+                        page.wait_for_url("**/s?*", timeout=min(timeout * 1000, 8000))
+                    except Exception:
+                        pass
+                    page.wait_for_load_state("domcontentloaded", timeout=timeout * 1000)
+                    try:
+                        page.wait_for_selector("li.res-list h3 a", state="attached",
+                                               timeout=min(timeout * 1000, 5000))
+                    except Exception:
+                        pass
+                else:
+                    # bing 兼容：input 填词，表单 submit（回车会误选联想词）
+                    box = page.locator("#sb_form_q")
+                    if box.count() == 0:
+                        box = page.locator("input[name=q]")
+                    box.fill(search_query)
+                    try:
+                        page.evaluate("() => document.querySelector('#sb_form').submit()")
+                    except Exception:
+                        box.press("Enter")
+                    try:
+                        page.wait_for_url("**/search?*", timeout=min(timeout * 1000, 8000))
+                    except Exception:
+                        pass
+                    page.wait_for_load_state("domcontentloaded", timeout=timeout * 1000)
+                    try:
+                        page.wait_for_selector("li.b_algo h2 a", state="attached",
+                                               timeout=min(timeout * 1000, 5000))
+                    except Exception:
+                        pass
                 try:
                     page.wait_for_timeout(200)
                 except Exception:
@@ -511,7 +526,7 @@ def _search_home_with_browser(query, timeout=BROWSER_TIMEOUT):
         parsed = urlparse(SEARCH_FALLBACK_URL)
         home_url = f"{parsed.scheme}://{parsed.netloc}/"
     except Exception:
-        home_url = "https://cn.bing.com/"
+        home_url = "https://www.so.com/"
     if not _is_safe_url(home_url):
         logger.warning("搜索首页 URL 未通过安全校验: %s", home_url)
         return ""
@@ -725,29 +740,61 @@ def _parse_bing_html(html, limit, source):
     return parsed
 
 
-def _search_via_browser(query, count, limit):
-    """浏览器搜索：用无头浏览器渲染 cn.bing.com 结果页并解析。
+def _parse_so_html(html, limit, source):
+    """解析 360 搜索结果页 HTML，返回 [{title,url,snippet,source}, ...]（不含 index）。
 
-    结果页每页约 10 条且翻页参数不生效，只取首页。
-    复用 fetch_url 的进程级 Playwright 线程，不额外启动浏览器进程。
-    失败时返回已拿到的部分结果或空列表。
+    结果条目为 li.res-list，标题 h3 a，真实地址在 a[data-mdurl]（href 是加密的
+    so.com/link 跳转，不能直接用），摘要在 .res-desc / .res-rich。
+    首条常是 AI 卡片（无 h3 a），自动跳过。
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    parsed = []
+    for li in soup.select("li.res-list"):
+        a = li.select_one("h3 a")
+        if not a:
+            continue  # AI 卡片等非自然结果
+        title = _node_text(a)
+        # 真实 URL 优先取 data-mdurl；否则退回 href 并还原相对地址
+        url = a.get("data-mdurl") or (a.get("href") or "").strip()
+        if url and url.startswith("/"):
+            url = "https://www.so.com" + url
+        if not title or not url or not _is_safe_url(url):
+            continue
+        cap = li.select_one(".res-desc") or li.select_one(".res-rich") or li.select_one("p")
+        snippet = _node_text(cap)
+        if len(snippet) > limit:
+            snippet = snippet[:limit] + "..."
+        parsed.append({"title": title, "url": url, "snippet": snippet, "source": source})
+    return parsed
+
+
+def _parse_search_html(html, limit, source):
+    """按页面结构自动选择解析器：360 结果页用 li.res-list，bing 用 li.b_algo。"""
+    if "res-list" in html:
+        return _parse_so_html(html, limit, source)
+    return _parse_bing_html(html, limit, source)
+
+
+def _search_via_browser(query, count, limit):
+    """浏览器搜索：用无头浏览器交互搜索并解析结果（默认 360，兼容 bing）。
+
+    模拟真实用户打开搜索首页 -> 输入框填词 -> 触发搜索按钮，避免直接拼 URL
+    导致的查询改写/实体泛化。复用进程级 Playwright worker 池，失败时返回空列表。
     """
     if not HAS_PLAYWRIGHT:
         return []
     label = _search_source_label()
-    # 主路径：模拟真实用户打开搜索首页 -> 输入框填词 -> 触发搜索。
-    # 实测中文长尾查询走直接拼 URL 会被 bing 错误改写（只留"松江"这类高频短词），
-    # 而交互路径带全 form/pq 参数，结果与浏览器一致。
+    # 主路径：交互搜索（worker 按首页结构自动适配 360 / bing）
     html = _search_home_with_browser(query, timeout=BROWSER_TIMEOUT)
     if html:
         try:
-            parsed = _parse_bing_html(html, limit, label)
+            parsed = _parse_search_html(html, limit, label)
             if parsed:
                 return parsed[:count]
             logger.warning("交互搜索未解析出结果，尝试直接拼链接兜底: %s", query)
         except Exception as e:
             logger.warning("交互搜索解析失败: %s", e)
-    # 兜底路径：交互方式失败时退回直接拼 URL（部分环境首页输入框结构可能变化）
+    # 兜底路径：交互方式失败时退回直接拼 URL
     target = SEARCH_FALLBACK_URL.replace("{query}", quote(query))
     if not _is_safe_url(target):
         logger.warning("浏览器搜索 URL 未通过安全校验: %s", target)
@@ -757,7 +804,7 @@ def _search_via_browser(query, count, limit):
         logger.warning("浏览器搜索未获取到页面: %s", target)
         return []
     try:
-        parsed = _parse_bing_html(html, limit, label)
+        parsed = _parse_search_html(html, limit, label)
     except Exception as e:
         logger.warning("浏览器搜索解析失败: %s", e)
         return []
