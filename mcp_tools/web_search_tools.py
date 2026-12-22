@@ -368,12 +368,13 @@ def _browser_worker(req_q):
                     # 首页结构变化时退回到 OR 选择器，仍找不到则抛错由外层兜底
                     box = page.locator("input[name=q]")
                 box.fill(search_query)
-                # 搜索按钮在很多版本里是隐藏/不可点的，点它会白白等 3 秒超时；
-                # 回车触发表单提交与点击按钮等价，也更稳定。仅回车异常时才点按钮。
+                # 直接提交表单，而不是按回车：fill 会触发 bing 的联想词下拉，
+                # 回车偶尔会选中第一条联想词（例如只留“存储”），导致返回百科泛页。
+                # 表单 submit 始终使用输入框里的完整 query，也绕开隐藏不可点的按钮。
                 try:
-                    box.press("Enter")
+                    page.evaluate("() => document.querySelector('#sb_form').submit()")
                 except Exception:
-                    page.locator("#sb_form_go").click(timeout=3000)
+                    box.press("Enter")
                 page.wait_for_load_state("domcontentloaded", timeout=timeout * 1000)
                 try:
                     page.wait_for_timeout(500)
