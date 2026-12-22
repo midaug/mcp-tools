@@ -73,6 +73,15 @@ try:
     BROWSER_TIMEOUT = int(os.getenv("FETCH_BROWSER_TIMEOUT", "20") or 20)
 except ValueError:
     BROWSER_TIMEOUT = 20
+# 浏览器 worker 池大小：Playwright Sync API 非线程安全，每个 worker 线程持有独立
+# 的 Playwright/browser 实例；N 个 worker 共享一个请求队列，并发处理渲染任务，
+# 避免模型并发调用 web_search 时全部排在单 worker 后面超时被客户端取消。
+# 默认 3：兼顾 2 核 CPU 与容器 1GB 内存（每个无头 chromium 约 150MB）。
+try:
+    BROWSER_POOL_SIZE = int(os.getenv("BROWSER_POOL_SIZE", "3") or 3)
+except ValueError:
+    BROWSER_POOL_SIZE = 3
+BROWSER_POOL_SIZE = max(1, min(BROWSER_POOL_SIZE, 8))
 
 # 抓取正文的超时（秒），可通过环境变量覆盖
 try:
@@ -250,11 +259,33 @@ def _smart_extract(html, url=""):
 
 
 # Playwright Sync API 不能在 asyncio 事件循环所在线程使用（FastMCP 工具运行在
-# asyncio 循环里），因此放到专用后台线程执行，通过队列通信。进程级复用一个
-# 浏览器实例，摊薄启动开销。
-_browser_thread = None
+# asyncio 循环里），因此放到专用后台线程执行，通过队列通信。
+# 采用 worker 池：进程级复用 BROWSER_POOL_SIZE 个后台线程，每个线程持有独立的
+# Playwright/browser 实例（Sync API 非线程安全，实例不能跨线程共享），共享一个
+# 请求队列。这样模型并发调用 web_search 时，多个浏览器任务能并行处理，而不是
+# 全排在单线程后面逐个超时。
+_browser_threads = []
 _browser_req_queue = None
 _browser_lock = threading.Lock()
+
+
+def _ensure_browser_pool():
+    """惰性启动浏览器 worker 池（持锁，幂等）。每个 worker 一个线程，独立实例。"""
+    global _browser_req_queue, _browser_threads
+    with _browser_lock:
+        if _browser_threads:
+            return
+        _browser_req_queue = queue.Queue()
+        for i in range(BROWSER_POOL_SIZE):
+            t = threading.Thread(
+                target=_browser_worker,
+                args=(_browser_req_queue,),
+                daemon=True,
+                name=f"playwright-renderer-{i}",
+            )
+            t.start()
+            _browser_threads.append(t)
+        logger.info("浏览器 worker 池已启动，大小=%d", BROWSER_POOL_SIZE)
 
 
 def _browser_worker(req_q):
@@ -449,7 +480,6 @@ def _render_with_browser(url, timeout=BROWSER_TIMEOUT, wait_fast=False):
 
     wait_fast=True 时跳过 networkidle 等待，适合服务端渲染的搜索结果页。
     """
-    global _browser_thread, _browser_req_queue
     if not HAS_PLAYWRIGHT:
         return ""
     # 导航前再次校验，防止解析结果变化后访问到内网地址
@@ -457,15 +487,7 @@ def _render_with_browser(url, timeout=BROWSER_TIMEOUT, wait_fast=False):
         logger.warning("浏览器渲染前 SSRF 校验未通过: %s", url)
         return ""
 
-    with _browser_lock:
-        if _browser_thread is None:
-            _browser_req_queue = queue.Queue()
-            _browser_thread = threading.Thread(
-                target=_browser_worker, args=(_browser_req_queue,), daemon=True,
-                name="playwright-renderer",
-            )
-            _browser_thread.start()
-
+    _ensure_browser_pool()
     result_q = queue.Queue(maxsize=1)
     _browser_req_queue.put((url, timeout, result_q, wait_fast))
     try:
@@ -482,7 +504,6 @@ def _search_home_with_browser(query, timeout=BROWSER_TIMEOUT):
     可避免 bing 对直接拼链接的中文长尾查询做错误的查询改写。首页 URL 从
     SEARCH_FALLBACK_URL 的 origin 推导，保证与浏览器检索入口同源、且经过安全校验。
     """
-    global _browser_thread, _browser_req_queue
     if not HAS_PLAYWRIGHT:
         return ""
     try:
@@ -494,15 +515,7 @@ def _search_home_with_browser(query, timeout=BROWSER_TIMEOUT):
         logger.warning("搜索首页 URL 未通过安全校验: %s", home_url)
         return ""
 
-    with _browser_lock:
-        if _browser_thread is None:
-            _browser_req_queue = queue.Queue()
-            _browser_thread = threading.Thread(
-                target=_browser_worker, args=(_browser_req_queue,), daemon=True,
-                name="playwright-renderer",
-            )
-            _browser_thread.start()
-
+    _ensure_browser_pool()
     result_q = queue.Queue(maxsize=1)
     # 五元组末位为 search_query，标记 worker 走交互搜索分支
     _browser_req_queue.put((home_url, timeout, result_q, True, query))
@@ -520,20 +533,12 @@ def interactive_search_html(start_url, query, interact_cfg, timeout=BROWSER_TIME
     与 _search_home_with_browser 共用同一个 Playwright 后台线程/浏览器实例。
     interact_cfg 的字段说明见 _browser_worker 内的通用交互分支。
     """
-    global _browser_thread, _browser_req_queue
     if not HAS_PLAYWRIGHT:
         return ""
     if not _is_safe_url(start_url):
         logger.warning("交互搜索起始页 URL 未通过安全校验: %s", start_url)
         return ""
-    with _browser_lock:
-        if _browser_thread is None:
-            _browser_req_queue = queue.Queue()
-            _browser_thread = threading.Thread(
-                target=_browser_worker, args=(_browser_req_queue,), daemon=True,
-                name="playwright-renderer",
-            )
-            _browser_thread.start()
+    _ensure_browser_pool()
     result_q = queue.Queue(maxsize=1)
     # 六元组末位为 interact_cfg，标记 worker 走通用交互分支
     _browser_req_queue.put((start_url, timeout, result_q, True, query, interact_cfg))
