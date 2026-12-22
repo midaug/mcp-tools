@@ -693,6 +693,10 @@ def _parse_bing_html(html, limit, source):
         if not title or not url or not _is_safe_url(url):
             continue
         cap = li.select_one(".b_caption p") or li.select_one("p")
+        if cap is not None:
+            # bing 会在摘要末尾塞一个“阅读更多”链接，它不是正文内容
+            for extra in cap.select("a.b_algoReadMore"):
+                extra.extract()
         snippet = _node_text(cap)
         if len(snippet) > limit:
             snippet = snippet[:limit] + "..."
