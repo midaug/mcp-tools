@@ -375,9 +375,22 @@ def _browser_worker(req_q):
                     page.evaluate("() => document.querySelector('#sb_form').submit()")
                 except Exception:
                     box.press("Enter")
-                page.wait_for_load_state("domcontentloaded", timeout=timeout * 1000)
+                # submit() 是异步导航，wait_for_load_state 可能命中提交前的旧页面；
+                # 先等地址真正变成 /search，再等结果节点出现。
                 try:
-                    page.wait_for_timeout(500)
+                    page.wait_for_url("**/search?*", timeout=min(timeout * 1000, 8000))
+                except Exception:
+                    pass
+                page.wait_for_load_state("domcontentloaded", timeout=timeout * 1000)
+                # 结果页偶发异步填充，固定 sleep 不够稳：等结果条目真正出现，
+                # 否则会拿到空 HTML 再走直接拼链接兜底（既慢又容易被改写）。
+                try:
+                    page.wait_for_selector("li.b_algo h2 a", state="attached",
+                                           timeout=min(timeout * 1000, 5000))
+                except Exception:
+                    pass
+                try:
+                    page.wait_for_timeout(200)
                 except Exception:
                     pass
                 logger.info("交互搜索完成 url=%s", page.url)
