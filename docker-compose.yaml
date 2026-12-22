@@ -19,8 +19,8 @@ services:
       - SEARCH_SX_TIMEOUT=3
       # 并行搜索合并去重后返回的结果条数
       - SEARCH_RESULT_COUNT=16
-      # 浏览器 worker 池大小：并发搜索时并行渲染的浏览器实例数（默认 3）
-      - BROWSER_POOL_SIZE=3
+      # 浏览器 worker 池大小：并发搜索时并行渲染的浏览器实例数（默认 2，匹配 2 核）
+      - BROWSER_POOL_SIZE=2
       # fetch_url 正文截断长度（字符），范围 500-50000
       - FETCH_MAX_LENGTH=6000
     network_mode: bridge

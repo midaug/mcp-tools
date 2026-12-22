@@ -76,11 +76,12 @@ except ValueError:
 # 浏览器 worker 池大小：Playwright Sync API 非线程安全，每个 worker 线程持有独立
 # 的 Playwright/browser 实例；N 个 worker 共享一个请求队列，并发处理渲染任务，
 # 避免模型并发调用 web_search 时全部排在单 worker 后面超时被客户端取消。
-# 默认 3：兼顾 2 核 CPU 与容器 1GB 内存（每个无头 chromium 约 150MB）。
+# 默认 2：实测 2 核 CPU 上 2 个 worker 最优（1 个排队久、3~4 个互相争抢 CPU 反而更慢），
+# 同时更省内存（每个无头 chromium 约 150MB）。
 try:
-    BROWSER_POOL_SIZE = int(os.getenv("BROWSER_POOL_SIZE", "3") or 3)
+    BROWSER_POOL_SIZE = int(os.getenv("BROWSER_POOL_SIZE", "2") or 2)
 except ValueError:
-    BROWSER_POOL_SIZE = 3
+    BROWSER_POOL_SIZE = 2
 BROWSER_POOL_SIZE = max(1, min(BROWSER_POOL_SIZE, 8))
 
 # 抓取正文的超时（秒），可通过环境变量覆盖
