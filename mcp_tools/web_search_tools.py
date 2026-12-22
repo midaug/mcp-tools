@@ -368,17 +368,18 @@ def _browser_worker(req_q):
                     # 首页结构变化时退回到 OR 选择器，仍找不到则抛错由外层兜底
                     box = page.locator("input[name=q]")
                 box.fill(search_query)
-                # 搜索首页的提交按钮 id 为 sb_form_go，但部分版本是隐藏/不可点的，
-                # 故优先尝试点击，失败则用回车提交（等价触发表单搜索）。
+                # 搜索按钮在很多版本里是隐藏/不可点的，点它会白白等 3 秒超时；
+                # 回车触发表单提交与点击按钮等价，也更稳定。仅回车异常时才点按钮。
                 try:
-                    page.locator("#sb_form_go").click(timeout=3000)
-                except Exception:
                     box.press("Enter")
+                except Exception:
+                    page.locator("#sb_form_go").click(timeout=3000)
                 page.wait_for_load_state("domcontentloaded", timeout=timeout * 1000)
                 try:
-                    page.wait_for_timeout(1000)
+                    page.wait_for_timeout(500)
                 except Exception:
                     pass
+                logger.info("交互搜索完成 url=%s", page.url)
             else:
                 page.goto(url, timeout=timeout * 1000, wait_until="domcontentloaded")
                 if wait_fast:
@@ -817,6 +818,7 @@ def search(query: str, count: int = 0) -> str:
             logger.warning("浏览器搜索失败: %s", e)
             return []
 
+    pool = None
     try:
         sx_results = []
         br_results = []
@@ -824,25 +826,27 @@ def search(query: str, count: int = 0) -> str:
         # 二者互不阻塞；浏览器通道关闭时仅跑 SearXNG 单路。
         if SEARCH_BROWSER_FALLBACK and HAS_PLAYWRIGHT:
             from concurrent.futures import TimeoutError as FutureTimeout
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                sx_future = pool.submit(run_searxng)
-                br_future = pool.submit(run_browser)
-                # 两路并行，但 SearXNG 上游慢时不等它拖累整体：超时即放弃该路，
-                # 用已返回的浏览器路结果作答（browser 路通常 1-3 秒）。
-                try:
-                    sx_results = sx_future.result(timeout=SEARCH_SX_TIMEOUT)
-                except FutureTimeout:
-                    logger.warning("SearXNG 路超时(>%ss)，本轮仅用浏览器路结果", SEARCH_SX_TIMEOUT)
-                    sx_future.cancel()
-                    sx_results = []
-                # 浏览器交互搜索比直接拼 URL 多一次首页导航，给足超时但仍有上限，
-                # 避免极端卡顿拖垮整个请求。
-                try:
-                    br_results = br_future.result(timeout=BROWSER_TIMEOUT + 15)
-                except FutureTimeout:
-                    logger.warning("浏览器路超时，本轮仅用 SearXNG 结果")
-                    br_future.cancel()
-                    br_results = []
+            # 不用 with：上下文管理器退出时会等待所有任务结束，慢路会把已经拿到的
+            # 快路结果也拖住（客户端常因此超时取消）。拿到结果后直接 shutdown 即可。
+            pool = ThreadPoolExecutor(max_workers=2)
+            sx_future = pool.submit(run_searxng)
+            br_future = pool.submit(run_browser)
+            # 两路并行，但 SearXNG 上游慢时不等它拖累整体：超时即放弃该路，
+            # 用已返回的浏览器路结果作答（browser 路通常 1-3 秒）。
+            try:
+                sx_results = sx_future.result(timeout=SEARCH_SX_TIMEOUT)
+            except FutureTimeout:
+                logger.warning("SearXNG 路超时(>%ss)，本轮仅用浏览器路结果", SEARCH_SX_TIMEOUT)
+                sx_future.cancel()
+                sx_results = []
+            # 浏览器交互搜索比直接拼 URL 多一次首页导航，给足超时但仍有上限，
+            # 避免极端卡顿拖垮整个请求。
+            try:
+                br_results = br_future.result(timeout=BROWSER_TIMEOUT + 15)
+            except FutureTimeout:
+                logger.warning("浏览器路超时，本轮仅用 SearXNG 结果")
+                br_future.cancel()
+                br_results = []
         else:
             sx_results = run_searxng()
 
@@ -884,6 +888,9 @@ def search(query: str, count: int = 0) -> str:
 
     except Exception as e:
         return json.dumps({"error": f"搜索处理异常: {str(e)}", "query": query}, ensure_ascii=False)
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 def test_search():
