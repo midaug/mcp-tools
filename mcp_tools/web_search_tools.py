@@ -56,10 +56,42 @@ SEARCH_ENGINES = [e.strip().lower() for e in
                   os.getenv("SEARCH_ENGINES", "so,toutiao").split(",") if e.strip()]
 if not SEARCH_ENGINES:
     SEARCH_ENGINES = ["so", "toutiao"]
-# 兜底阈值：浏览器通道合并去重后结果少于该条数时，才调用 SearXNG 补位。
-# 默认 3——两路都正常时（每条 10+ 结果）不会触发兜底，SearXNG 仅在浏览器源
-# 被验证页拦截/无结果时才启用，避免其低质结果污染主线。
+# 兜底阈值：主通道（浏览器 + OpenSERP）合并去重后结果少于该条数时，才调用
+# SearXNG 补位。默认 3——主通道正常时（每路 6-10 条）不会触发，SearXNG 仅在
+# 主通道被拦截/无结果时才启用，避免其低质结果污染主线。
 SEARCH_FALLBACK_MIN = int(os.getenv("SEARCH_FALLBACK_MIN", "3") or 3)
+# OpenSERP 补充搜索源地址（如 http://10.0.0.108:7000）；置空则关闭该通道。
+# OpenSERP 提供 google/duckduckgo/bing/baidu 等引擎的浏览器检索，作为 360/头条
+# 之外的补充源与浏览器通道并行合并。
+OPENSERP_HOST = os.getenv("OPENSERP_HOST", "").strip().rstrip("/")
+# OpenSERP 中参与合并的引擎（逗号分隔）。默认 google,duckduckgo,bing,baidu
+OPENSERP_ENGINES = [e.strip().lower() for e in
+                    os.getenv("OPENSERP_ENGINES", "google,duckduckgo,bing,baidu").split(",")
+                    if e.strip()]
+if not OPENSERP_ENGINES:
+    OPENSERP_ENGINES = ["google", "duckduckgo", "bing", "baidu"]
+# 等待 OpenSERP 的最长秒数：其 google 引擎浏览器渲染约 8s，并发下约 14s，默认 15s
+try:
+    OPENSERP_TIMEOUT = float(os.getenv("OPENSERP_TIMEOUT", "15") or 15)
+except ValueError:
+    OPENSERP_TIMEOUT = 15.0
+# 每个 OpenSERP 引擎取回的结果条数（>10 会触发翻页，明显变慢，默认 10）
+try:
+    OPENSERP_PER_ENGINE = int(os.getenv("OPENSERP_PER_ENGINE", "10") or 10)
+except ValueError:
+    OPENSERP_PER_ENGINE = 10
+OPENSERP_PER_ENGINE = max(1, min(OPENSERP_PER_ENGINE, 20))
+# 来源质量排序与加权（数字越大质量越高/越靠前）：
+#   google > 头条(toutiao) > 360(so) > duckduckgo > bing > baidu > searxng(兜底)
+# 排序综合分 = 相关性分 + 来源质量 * SOURCE_QUALITY_WEIGHT，相关性主导、质量同档优先
+SOURCE_QUALITY_ORDER = ["google", "toutiao", "so", "duckduckgo", "bing", "baidu", "searxng"]
+_SOURCE_QUALITY = {"google": 6, "toutiao": 5, "so": 4, "duckduckgo": 3,
+                   "bing": 2, "baidu": 1, "searxng": 0}
+try:
+    SOURCE_QUALITY_WEIGHT = float(os.getenv("SOURCE_QUALITY_WEIGHT", "0.6") or 0.6)
+except ValueError:
+    SOURCE_QUALITY_WEIGHT = 0.6
+SOURCE_QUALITY_WEIGHT = max(0.0, min(SOURCE_QUALITY_WEIGHT, 5.0))
 # SearXNG 启用的引擎（逗号分隔）。默认 bing + 360search 双源互补：
 # bing 对强实体词（如"龙湖"/"存储芯片"）会锁定百科/官网实体、忽略长尾意图，
 # 360 搜索对这类中文长尾召回更好，两路互补再由相关性排序把命中意图的结果顶前。
@@ -999,22 +1031,132 @@ def _search_via_searxng(query, count, limit, language, timeout=30):
     return parsed
 
 
+def _search_via_openserp(query, count, limit, timeout=15):
+    """OpenSERP 补充搜索源（/mega/search 聚合），返回 [{title,url,snippet,source}, ...]。
+
+    OpenSERP 内部并行检索 google/duckduckgo/bing/baidu 并合并；每条结果标注
+    source=openserp:<engine> 便于按来源质量排序。google 部分结果为加密跳转
+    （google.com/goto?url=...），无法还原真实地址且本机直连 google 不可达，
+    直接跳过，避免后续 fetch_url 失败。
+    """
+    if not OPENSERP_HOST:
+        return []
+    engine_limit = max(1, min(count, OPENSERP_PER_ENGINE))
+    params = {
+        "text": query,
+        "engines": ",".join(OPENSERP_ENGINES),
+        "mode": "balanced",
+        "limit": engine_limit,
+    }
+    try:
+        response = requests.get(f"{OPENSERP_HOST}/mega/search", params=params,
+                                timeout=timeout)
+        if response.status_code != 200:
+            logger.warning("OpenSERP 请求失败: 状态码 %s", response.status_code)
+            return []
+        data = response.json()
+    except Exception as e:
+        logger.warning("OpenSERP 搜索异常: %s", e)
+        return []
+
+    parsed = []
+    for item in data.get("results", []):
+        # 仅保留自然结果，跳过广告/非自然条目
+        if item.get("type") not in (None, "organic"):
+            continue
+        title = (item.get("title") or "").strip()
+        url = (item.get("url") or "").strip()
+        if not title or not url or not _is_safe_url(url):
+            continue
+        # google 加密跳转链接无法还原真实地址（国内直连 google 也不可达）
+        if "google.com/goto" in url or "google.com/url?" in url:
+            continue
+        snippet = (item.get("snippet") or "").strip()
+        if len(snippet) > limit:
+            snippet = snippet[:limit] + "..."
+        engine = (item.get("engine") or "openserp").strip().lower()
+        parsed.append({
+            "title": title,
+            "url": url,
+            "snippet": snippet,
+            "source": f"openserp:{engine}",
+        })
+    return parsed[:max(count * 2, 24)]
+
+
+def _source_engine_name(source):
+    """把 source 标签归一为质量排序用的引擎名。
+
+    例如 browser:www.so.com → so、browser:so.toutiao.com → toutiao、
+    openserp:google → google、searxng:bing → searxng（兜底统一按最低质量）。
+    """
+    s = (source or "").lower()
+    if s.startswith("searxng"):
+        return "searxng"
+    if s.startswith("openserp:"):
+        return s.split(":", 1)[1].split(":", 1)[0]
+    if s.startswith("browser:"):
+        host = s.split(":", 1)[1] if ":" in s else ""
+        if "toutiao" in host:
+            return "toutiao"
+        if "so.com" in host:
+            return "so"
+        if "bing" in host:
+            return "bing"
+        return host
+    return "other"
+
+
+def _source_quality(item):
+    """返回该结果来源的质量分（数字越大质量越高）。"""
+    return _SOURCE_QUALITY.get(_source_engine_name(item.get("source")), 0)
+
+
+def _url_dedup_key(url):
+    """URL 去重键：统一大小写，并剔除不改变内容的跟踪/分享参数。
+
+    例如同一篇虎嗅文章可能被返回为 .../4904875.html 和 .../4904875.html?type=...
+    这里对 .html/.htm 文章页直接忽略 query（多媒体现在 query 里的是分享/跟踪参数），
+    其余页面仅剔除 utm_*/spm 等常见跟踪参数，避免把不同内容页误合并。
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        p = urlparse(raw)
+    except Exception:
+        return raw.rstrip("/").lower()
+    path = p.path.lower()
+    query = p.query
+    if path.endswith((".html", ".htm")):
+        query = ""
+    elif query:
+        from urllib.parse import parse_qsl, urlencode
+        pairs = [(k, v) for k, v in parse_qsl(query, keep_blank_values=True)
+                 if not k.lower().startswith(("utm_", "spm", "fbclid", "gclid", "share_"))]
+        query = urlencode(pairs)
+    key = f"{p.scheme.lower()}://{p.netloc.lower()}{path}"
+    if query:
+        key += f"?{query}"
+    return key.rstrip("/")
+
+
 def _merge_results(*batches):
-    """合并多路结果：按 URL 去重，交错取用（各路均衡），保证来源多样性。"""
-    seen = set()
-    merged = []
-    max_len = max((len(b) for b in batches), default=0)
-    for i in range(max_len):
-        for batch in batches:
-            if i >= len(batch):
+    """合并多路结果：按 URL 去重，同一 URL 保留来源质量最高的一条。
+
+    同一链接可能被多个来源返回（如 google/bing/duckduckgo 都命中同一篇知乎），
+    去重时保留质量优先级更高的来源；后续综合排序再统一处理顺序。
+    """
+    merged = {}
+    for batch in batches:
+        for item in (batch or []):
+            key = _url_dedup_key(item.get("url"))
+            if not key:
                 continue
-            item = batch[i]
-            key = (item.get("url") or "").rstrip("/").lower()
-            if not key or key in seen:
-                continue
-            seen.add(key)
-            merged.append(item)
-    return merged
+            cur = merged.get(key)
+            if cur is None or _source_quality(item) > _source_quality(cur):
+                merged[key] = item
+    return list(merged.values())
 
 
 def _query_terms(query):
@@ -1058,17 +1200,21 @@ def _relevance_score(query, item):
         penalty += 0.35
     if any(d in url for d in ("haokan.baidu.com", "ai.so.com", "so.com/search")):
         penalty += 0.5  # 泛视频聚合 / 搜索跳转页，多为标题党或二次聚合
+    if any(d in url for d in ("wenku.so.com", "360kan.com/s?q=", "image.so.com")):
+        penalty += 0.8  # 站内搜索/图片/文库聚合页：标题几乎复述 query，无正文价值
     if re.match(r"https?://[^/]+/?$", url):  # 纯站点首页，无路径
         penalty += 0.2
     return ratio * 10 + hit - penalty * 10
 
 
 def search(query: str, count: int = 0) -> str:
-    """多路浏览器搜索引擎并行检索，SearXNG 兜底，合并去重后返回标题/链接/摘要。
+    """多源并行检索：浏览器通道（360/头条）+ OpenSERP 补充，SearXNG 兜底。
 
-    主通道：SEARCH_ENGINES 中的引擎（默认 so + toutiao）并行交互搜索，各自解析；
-    合并按 URL 去重、交错均衡，再按相关性重排。仅当浏览器通道合并结果少于
-    SEARCH_FALLBACK_MIN 条时，才调用 SearXNG 补位（避免其低质结果污染主线）。
+    主通道：SEARCH_ENGINES（默认 so + toutiao）与 OpenSERP 的
+    google/duckduckgo/bing/baidu 并行检索，合并去重（同一 URL 保留质量更高的
+    来源），再按「相关性分 + 来源质量加权」排序。来源质量顺序：
+    google > 头条 > 360 > duckduckgo > bing > baidu > searxng（兜底最低）。
+    仅当主通道合并结果少于 SEARCH_FALLBACK_MIN 条时，才调用 SearXNG 补位。
     条数由 SEARCH_RESULT_COUNT 决定（默认 16），摘要长度由 SEARXNG_SNIPPET_LEN 决定。
     """
     from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
@@ -1083,35 +1229,48 @@ def search(query: str, count: int = 0) -> str:
     try:
         browser_batches = []   # 各引擎结果列表
         used_engines = []
+        openserp_results = []
         sx_results = []
 
-        if SEARCH_BROWSER_FALLBACK and HAS_PLAYWRIGHT:
-            # 浏览器各引擎并行提交；每个 _search_via_browser 内部把任务放进
-            # Playwright worker 池（大小 BROWSER_POOL_SIZE），两引擎正好各占一个。
-            pool = ThreadPoolExecutor(max_workers=max(len(SEARCH_ENGINES), 1))
-            futures = {}
-            for engine in SEARCH_ENGINES:
-                futures[engine] = pool.submit(
-                    lambda e=engine: _search_via_browser(query, candidate, limit, e))
+        browser_enabled = SEARCH_BROWSER_FALLBACK and HAS_PLAYWRIGHT
+        openserp_enabled = bool(OPENSERP_HOST)
 
-            for engine, fut in futures.items():
+        if browser_enabled or openserp_enabled:
+            # 浏览器各引擎与 OpenSERP 并行提交：浏览器任务进 Playwright worker 池，
+            # OpenSERP 为独立 HTTP 请求，两路互不阻塞。
+            workers = (len(SEARCH_ENGINES) if browser_enabled else 0) + (1 if openserp_enabled else 0)
+            pool = ThreadPoolExecutor(max_workers=max(workers, 1))
+            futures = {}
+            if browser_enabled:
+                for engine in SEARCH_ENGINES:
+                    futures[("browser", engine)] = pool.submit(
+                        lambda e=engine: _search_via_browser(query, candidate, limit, e))
+            if openserp_enabled:
+                futures[("openserp", "openserp")] = pool.submit(
+                    lambda: _search_via_openserp(query, candidate, limit, OPENSERP_TIMEOUT))
+
+            for (kind, name), fut in futures.items():
+                wait = (BROWSER_TIMEOUT + 15) if kind == "browser" else (OPENSERP_TIMEOUT + 5)
                 try:
-                    batch = fut.result(timeout=BROWSER_TIMEOUT + 15)
+                    batch = fut.result(timeout=wait)
                 except FutureTimeout:
-                    logger.warning("浏览器搜索超时 engine=%s", engine)
+                    logger.warning("%s 搜索超时: %s", kind, name)
                     fut.cancel()
                     batch = []
                 except Exception as e:
-                    logger.warning("浏览器搜索失败 engine=%s: %s", engine, e)
+                    logger.warning("%s 搜索失败 %s: %s", kind, name, e)
                     batch = []
-                browser_batches.append(batch)
-                used_engines.append(engine)
+                if kind == "browser":
+                    browser_batches.append(batch)
+                    used_engines.append(name)
+                else:
+                    openserp_results = batch
 
-            # 浏览器结果不足时才启用 SearXNG 兜底
-            browser_total = sum(len(b) for b in browser_batches)
-            if browser_total < SEARCH_FALLBACK_MIN:
-                logger.info("浏览器结果不足(%d<%d)，启用 SearXNG 兜底",
-                            browser_total, SEARCH_FALLBACK_MIN)
+            # 主通道（浏览器 + OpenSERP）结果不足时才启用 SearXNG 兜底
+            primary_total = sum(len(b) for b in browser_batches) + len(openserp_results)
+            if primary_total < SEARCH_FALLBACK_MIN:
+                logger.info("主通道结果不足(%d<%d)，启用 SearXNG 兜底",
+                            primary_total, SEARCH_FALLBACK_MIN)
                 try:
                     sx_results = _search_via_searxng(
                         query, candidate, limit, language, timeout=SEARCH_SX_TIMEOUT)
@@ -1119,18 +1278,19 @@ def search(query: str, count: int = 0) -> str:
                     logger.warning("SearXNG 兜底失败: %s", e)
                     sx_results = []
         else:
-            # 浏览器通道关闭：SearXNG 作为唯一来源
+            # 主通道全部关闭：SearXNG 作为唯一来源
             try:
                 sx_results = _search_via_searxng(
                     query, candidate, limit, language, timeout=SEARCH_SX_TIMEOUT)
             except Exception as e:
                 logger.warning("SearXNG 搜索失败: %s", e)
 
-        # 合并去重：先合并各浏览器引擎（交错均衡），再补 SearXNG
-        merged = _merge_results(*browser_batches) if browser_batches else []
-        merged = _merge_results(merged, sx_results)
-        # 按相关性重排：把真正命中长尾意图的结果顶前（稳定排序，同分保留原顺序）
-        merged.sort(key=lambda it: -_relevance_score(query, it))
+        # 合并去重：浏览器 + OpenSERP 为主通道，SearXNG 仅兜底补位
+        merged = _merge_results(*browser_batches, openserp_results, sx_results)
+        # 综合排序：相关性分为主，来源质量加权
+        # （google > 头条 > 360 > duckduckgo > bing > baidu > searxng）
+        merged.sort(key=lambda it: -(_relevance_score(query, it)
+                                     + _source_quality(it) * SOURCE_QUALITY_WEIGHT))
         results = merged[:SEARCH_RESULT_COUNT]
         for idx, item in enumerate(results, 1):
             item["index"] = idx
@@ -1157,8 +1317,11 @@ def search(query: str, count: int = 0) -> str:
             "sources": {
                 "engines": used_engines,
                 "browser_candidates": [len(b) for b in browser_batches],
+                "openserp_engines": list(OPENSERP_ENGINES) if openserp_enabled else [],
+                "openserp_candidates": len(openserp_results),
                 "searxng_candidates": len(sx_results),
                 "searxng_used": bool(sx_results),
+                "quality_order": SOURCE_QUALITY_ORDER,
                 "adopted": adopted,
             },
             "snippet_limit": limit,

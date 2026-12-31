@@ -25,7 +25,7 @@
 ## 环境要求
 
 - Python >= 3.13（本地直接运行若不装 Playwright，会自动跳过浏览器渲染兜底，不影响其他能力）
-- 主搜索走内置无头浏览器（360 + 头条），无需额外服务；[SearXNG](https://github.com/searxng/searxng) 仅作兜底，可选（需开启 JSON 输出格式）
+- 主搜索走内置无头浏览器（360 + 头条），可选接入 [OpenSERP](https://github.com/karust/openserp) 作为补充源（google/duckduckgo/bing/baidu 聚合）；[SearXNG](https://github.com/searxng/searxng) 仅作最终兜底（可选，需开启 JSON 输出格式）
 - Docker 部署使用 glibc 版基础镜像（`3.13-bookworm`），因无头浏览器不支持 musl 环境
 
 ## 本地运行
@@ -34,8 +34,9 @@
 # 安装依赖（推荐 uv）
 uv sync
 
-# 配置 SearXNG 地址
+# 配置 SearXNG 地址（兜底）与可选 OpenSERP 补充源
 export SEARXNG_HOST=http://localhost:8080
+export OPENSERP_HOST=http://localhost:7000    # 不设置则关闭 OpenSERP 通道
 
 # 启动服务（默认 http://0.0.0.0:8000/mcp）
 python main.py
@@ -65,13 +66,18 @@ docker compose up -d --build
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `SEARXNG_HOST` | `http://localhost:8080` | SearXNG 服务地址（需支持 `?format=json`），仅作兜底 |
+| `SEARXNG_HOST` | `http://localhost:8080` | SearXNG 服务地址（需支持 `?format=json`），优先级最低，仅作最终兜底 |
 | `SEARXNG_SNIPPET_LEN` | `300` | 搜索摘要截断字符数，范围 50–2000；当前 compose 配为 `500` |
 | `SEARXNG_ENGINES` | `bing,360search` | SearXNG 兜底时启用的引擎（逗号分隔）；留空则不限制 |
 | `SEARXNG_LANGUAGE` | `zh` | 搜索语言 |
-| `SEARCH_BROWSER_FALLBACK` | `1` | 浏览器搜索主通道（`1` 开 / `0` 关，关闭则仅用 SearXNG） |
+| `SEARCH_BROWSER_FALLBACK` | `1` | 浏览器搜索主通道（`1` 开 / `0` 关） |
 | `SEARCH_ENGINES` | `so,toutiao` | 浏览器并行搜索引擎（逗号分隔）：`so`=360 搜索、`toutiao`=头条搜索、`bing`=兼容入口。两路同时检索后合并去重 |
-| `SEARCH_FALLBACK_MIN` | `3` | 兜底阈值：浏览器通道合并结果少于该条数时才调用 SearXNG 补位 |
+| `OPENSERP_HOST` | 空 | OpenSERP 补充搜索源地址（如 `http://10.0.0.108:7000`），置空则关闭该通道 |
+| `OPENSERP_ENGINES` | `google,duckduckgo,bing,baidu` | OpenSERP 中参与合并的引擎（逗号分隔） |
+| `OPENSERP_TIMEOUT` | `15` | 等待 OpenSERP 的最长秒数（其 google 引擎约 8s，并发下约 14s） |
+| `OPENSERP_PER_ENGINE` | `10` | 每个 OpenSERP 引擎取回的候选条数（>10 会触发翻页，明显变慢） |
+| `SOURCE_QUALITY_WEIGHT` | `0.6` | 来源质量加权系数。综合分 = 相关性分 + 来源质量分 × 系数；质量顺序：google > 头条 > 360 > duckduckgo > bing > baidu > searxng |
+| `SEARCH_FALLBACK_MIN` | `3` | 兜底阈值：主通道（浏览器 + OpenSERP）合并结果少于该条数时才调用 SearXNG 补位 |
 | `SEARCH_RESULT_COUNT` | `16` | 合并去重后返回的结果条数上限，范围 1–40 |
 | `SEARCH_SX_TIMEOUT` | `3` | SearXNG 兜底请求的最长等待秒数 |
 | `SEARCH_FALLBACK_URL` | `https://www.so.com/s?q={query}` | 360 搜索的兜底链接模板（交互失败时直拼访问）；需指向公网可访问地址 |
@@ -95,7 +101,7 @@ docker compose up -d --build
 
 ### 搜索策略
 
-`web_search` 以内置浏览器为**主通道**，按 `SEARCH_ENGINES`（默认 `so,toutiao`）并行检索 360 搜索与头条搜索，两路互不阻塞；结果按链接去重、交错合并后返回，上限由 `SEARCH_RESULT_COUNT` 控制（默认 16）。浏览器像真实用户一样打开搜索页、在输入框填入关键词并提交搜索，以获得更准确的中文长尾结果；仅当交互方式取不到结果时才退回直接访问搜索链接。SearXNG 作为**兜底**：仅当浏览器通道合并结果少于 `SEARCH_FALLBACK_MIN`（默认 3）条时才调用，避免其低质结果污染主线。每条结果的 `source` 字段标明采用来源（如 `browser:www.so.com`、`browser:so.toutiao.com`、`searxng:bing`），响应中的 `sources` 字段列出启用的引擎、各路候选数、是否用了兜底及各自被采用的条数。当其中一路被验证页拦截或无结果时，另一路仍能返回有效结果。返回的仅是标题、链接和简短摘要，需要正文时请调用 `fetch_url`。
+`web_search` 以**内置浏览器 + OpenSERP 为并行主通道**：浏览器按 `SEARCH_ENGINES`（默认 `so,toutiao`）检索 360 搜索与头条搜索，同时调用 OpenSERP 的 `/mega/search` 聚合 google、duckduckgo、bing、baidu，各路互不阻塞；结果按链接去重（同一 URL 保留来源质量更高的一条，文章页忽略跟踪参数），再按「相关性分 + 来源质量加权」排序（`SOURCE_QUALITY_WEIGHT`，默认 0.6；质量顺序 google > 头条 > 360 > duckduckgo > bing > baidu > searxng），上限由 `SEARCH_RESULT_COUNT` 控制（默认 16）。浏览器像真实用户一样打开搜索页、在输入框填入关键词并提交搜索，以获得更准确的中文长尾结果；仅当交互方式取不到结果时才退回直接访问搜索链接。SearXNG 优先级最低，仅当主通道合并结果少于 `SEARCH_FALLBACK_MIN`（默认 3）条时才调用，避免其低质结果污染主线。每条结果的 `source` 字段标明采用来源（如 `browser:www.so.com`、`browser:so.toutiao.com`、`openserp:google`、`openserp:duckduckgo`、`searxng:bing`），响应中的 `sources` 字段列出启用的引擎、各路候选数、质量顺序、是否用了兜底及各自被采用的条数。OpenSERP 的 google 结果中部分为加密跳转链接（`google.com/goto`），无法还原真实地址，解析时会被跳过。返回的仅是标题、链接和简短摘要，需要正文时请调用 `fetch_url`。
 
 `smzdm_deals` 携带浏览器请求身份访问好价站点，解析结果卡片返回标题、链接、现价、原价、平台、发布时间、概览等字段。支持两种模式：
 
@@ -137,7 +143,7 @@ docker compose up -d --build
 main.py                       # MCP 服务入口与工具注册
 mcp_tools/
   ├── time_tools.py           # 日历/农历/日期计算
-  └── web_search_tools.py     # 并行搜索（360 + 头条浏览器主通道，SearXNG 兜底）与网页正文抓取
+  └── web_search_tools.py     # 并行搜索（360 + 头条浏览器 + OpenSERP 补充，SearXNG 兜底）与网页正文抓取
 requirements.txt              # 运行依赖
 pyproject.toml / uv.lock      # 项目元数据与锁定依赖
 Dockerfile / Dockerfile.optimized
